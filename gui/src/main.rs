@@ -165,6 +165,10 @@ impl App {
                     let count=removed.len();
                     for p in &removed {self.remove_result(p);}
                     for (from,to) in &moves {
+                        if let Some(root)=self.root.as_mut(){
+                            let old=root.clone();*root=scan::remap_path(&old,from,to);
+                            if *root!=old{self.cfg.root=friendly(root);}
+                        }
                         for (_,mut f) in std::mem::take(&mut self.results){
                             scan::remap_folder(&mut f,from,to);
                             self.results.insert(f.path.clone(),f);

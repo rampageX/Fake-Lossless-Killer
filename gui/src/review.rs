@@ -24,12 +24,22 @@ pub fn catalog(path:&Path,history:&Path,opts:Options)->Result<Vec<Review>,String
     for row in catalog.rows {
         if let Ok(list)=persistence::load_history(history,&row.path){import_list(&mut c,&list.root,&list.folders);}
     }
+    // Old test versions persisted renamed cache keys even without a saved report.
+    for (p,marker) in c.entries.clone(){
+        if !scan::is_marked(&p) || c.reviews.contains_key(&p){continue;}
+        let root=p.parent().unwrap_or(&p).to_path_buf();
+        if scan::live_signature(&root,&p).is_err(){continue;}
+        let folder=scan::review_folder(&p,opts);
+        c.reviews.insert(p.clone(),record(ReviewKind::Marked,&root,folder,Some(marker.signature)));
+        c.false_positives.remove(&p);
+    }
     for (p,sig) in c.false_positives.clone(){
         if c.reviews.contains_key(&p){continue;}
         let root=p.parent().unwrap_or(&p).to_path_buf();
         let folder=if scan::live_signature(&root,&p).is_ok(){scan::review_folder(&p,opts)}
             else{Folder{path:p.clone(),rows:vec![],snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts}};
-        c.reviews.insert(p.clone(),record(ReviewKind::FalsePositive,&root,folder,Some(sig)));
+        let kind=if scan::is_marked(&p){c.false_positives.remove(&p);ReviewKind::Marked}else{ReviewKind::FalsePositive};
+        c.reviews.insert(p.clone(),record(kind,&root,folder,Some(sig)));
     }
     // Upgrade legacy records, including ones enriched by saved history.
     if c.reviews.len()!=before || !c.reviews.is_empty(){c.save(path)?;}

@@ -658,6 +658,25 @@ mod tests {
         assert!(scan(full,false).iter().any(|e|matches!(e,Event::Folder(_))));
         assert!(!Cache::load(&cache_path).unwrap().false_positives.contains_key(&album));
     }
+    #[test] fn review_catalog_migrates_older_cache_without_history(){
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");fs::create_dir_all(root.join("☠ legacy")).unwrap();fs::create_dir_all(root.join("legacy-fp")).unwrap();
+        let root=root.canonicalize().unwrap();let marked=root.join("☠ legacy");let fp=root.join("legacy-fp");
+        tone(&marked.join("a.wav"),10000.0);tone(&fp.join("b.wav"),10000.0);
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let path=tmp.path().join("cache.json");let history=tmp.path().join("history");
+        let mut cache=Cache::default();
+        cache.entries.insert(marked.clone(),Marker{signature:live_signature(&root,&marked).unwrap(),rule:opts.into(),matched:true});
+        cache.false_positives.insert(fp.clone(),live_signature(&root,&fp).unwrap());
+        cache.save(&path).unwrap();
+        let catalog=crate::review::catalog(&path,&history,opts).unwrap();
+        assert_eq!(catalog.len(),2);
+        assert!(catalog.iter().any(|r|r.kind==ReviewKind::Marked && r.folder.path==marked));
+        assert!(catalog.iter().any(|r|r.kind==ReviewKind::FalsePositive && r.folder.path==fp));
+        assert!(matches!(crate::review::reset(&path,&history,vec![marked,fp]),Event::Reviewed{recheck:2,ref errors,..} if errors.is_empty()));
+        assert!(root.join("legacy").exists());
+        assert!(Cache::load(&path).unwrap().reviews.is_empty());
+    }
     #[test] fn review_pages_reset_and_restore() {
         use crate::review;
         let tmp=tempfile::tempdir().unwrap();
