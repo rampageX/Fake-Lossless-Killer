@@ -501,7 +501,6 @@ impl eframe::App for App {
             if self.history_page {self.history_ui(ui);return;}
             ui.horizontal(|ui|{
                 ui.heading("Fake 目录");
-                let root=self.root.as_ref();
                 let all:Vec<_>=self.results.keys().cloned().collect();
                 let mut checked=!all.is_empty() && all.iter().all(|p|self.selected.contains(p));
                 if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选")).changed(){
@@ -513,7 +512,7 @@ impl eframe::App for App {
                     if ui.add_enabled(enabled && count>0,egui::Button::new(format!("删除 ({count})")).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
                         self.confirm=true;self.permanent=false;self.typed.clear();
                     }
-                    if ui.add_enabled(enabled && self.selected.iter().any(|p|self.results.get(p).is_some_and(|f|root.is_some_and(|r|scan::markable(r,f)))),egui::Button::new(format!("标记 ({})",self.selected.len()))).clicked(){
+                    if ui.add_enabled(enabled && self.selected.iter().any(|p|self.results.get(p).is_some_and(|f|self.root.as_ref().is_some_and(|r|scan::markable(r,f)))),egui::Button::new(format!("标记 ({})",self.selected.len()))).clicked(){
                         self.confirm_mark=true;
                     }
                     if ui.add_enabled(enabled && !self.selected.is_empty(),egui::Button::new(format!("误报 ({})",self.selected.len()))).clicked(){self.confirm_false=true;}
