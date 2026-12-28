@@ -1,4 +1,12 @@
-# lossless-checker
+# Fake Lossless Killer · Windows GUI
+
+<img src="gui/assets/flk.png" width="96" alt="FLK logo">
+
+[Windows x64 download](https://github.com/rampageX/Fake-Lossless-Killer/releases) · [GUI guide](gui/README.md) · [Changelog](gui/CHANGELOG.md)
+
+Native GUI for recursive album screening, directory verification cache, historical results, external [Spek](https://github.com/rampageX/spek/releases) review and explicitly confirmed deletion. The original read-only CLI is documented below.
+
+# lossless-checker CLI
 
 [中文说明](./README.zh-CN.md)
 

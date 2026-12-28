@@ -8,6 +8,14 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 fn main() {
+    println!("cargo:rerun-if-changed=assets/flk.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut resource = winresource::WindowsResource::new();
+        resource.set_icon("assets/flk.ico");
+        resource.set("ProductName", "Fake Lossless Killer");
+        resource.set("FileDescription", "Fake Lossless Killer");
+        resource.compile().expect("embed FLK Windows icon");
+    }
     let mut files = vec![PathBuf::from("../Cargo.toml"), PathBuf::from("../Cargo.lock")];
     collect(Path::new("../src"), &mut files);
     files.sort();

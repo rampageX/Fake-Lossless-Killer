@@ -1,7 +1,11 @@
-# Fake Lossless Killer (Windows GUI preview)
+# Fake Lossless Killer (Windows GUI)
+
+![FLK logo](assets/flk.png)
+
+[Download](https://github.com/rampageX/Fake-Lossless-Killer/releases) · [Changelog](CHANGELOG.md)
 
 Native Rust GUI, using the original lossless-checker PCM and DSD detector (no CLI subprocesses).
-Extract the ZIP, run fake-lossless-killer.exe, select a music folder and choose Quick or Full analysis.
+Extract the ZIP, run FakeLosslessKiller.exe, select a music folder and choose Quick or Full analysis.
 
 - Quick: sample N evenly spaced files per direct directory; all sampled files must trigger a selected Fake finding.
 - Full: analyze all supported files per directory; Fake / all candidate files must meet the configured threshold. Errors and inconclusive files never become Fake.
@@ -21,6 +25,6 @@ cargo test --manifest-path gui/Cargo.toml
 cargo build --release --manifest-path gui/Cargo.toml
 ```
 
-Preview limitations: Windows GUI interaction, Spek compatibility, local HDD/SSD and network recycle behavior require real-machine validation. Upstream detection remains heuristic; review before deleting.
+Notes: Windows GUI interaction, Spek compatibility, local HDD/SSD and network recycle behavior require real-machine validation. Upstream detection remains heuristic; review before deleting.
 
 Licensed GPL-3.0, as is the upstream engine.

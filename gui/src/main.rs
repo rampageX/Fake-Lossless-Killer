@@ -548,7 +548,8 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let cfg=load();
     let options=eframe::NativeOptions {
-        viewport:egui::ViewportBuilder::default().with_inner_size([cfg.width.clamp(760.0,3000.0),cfg.height.clamp(500.0,2000.0)]).with_min_inner_size([760.0,500.0]),
+        viewport:egui::ViewportBuilder::default().with_inner_size([cfg.width.clamp(760.0,3000.0),cfg.height.clamp(500.0,2000.0)]).with_min_inner_size([760.0,500.0])
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/flk.rgba").to_vec(), width:64, height:64 }),
         ..Default::default()
     };
     eframe::run_native("Fake Lossless Killer",options,Box::new(move|cc|Ok(Box::new(App::new(cc,cfg)))))

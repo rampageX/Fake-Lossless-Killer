@@ -1,0 +1,104 @@
+name: Publish Windows GUI
+on:
+  push:
+    branches: ["release/gui-v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'rampageX/Fake-Lossless-Killer' && startsWith(github.ref_name, 'release/gui-v')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            gui -> target
+      - name: Verify release version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path gui/Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "release/gui-v$version") { throw "Branch/version mismatch" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Test engine and CLI
+        run: cargo test --locked
+      - name: Resolve GUI dependencies
+        run: cargo generate-lockfile --manifest-path gui/Cargo.toml
+      - name: Test GUI and safety rules
+        run: cargo test --locked --release --manifest-path gui/Cargo.toml
+      - name: Build Windows release
+        run: cargo build --locked --release --manifest-path gui/Cargo.toml
+      - name: Package and verify embedded icon
+        shell: pwsh
+        run: |
+          $dir = "Fake-Lossless-Killer-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item gui/target/release/fake-lossless-killer.exe "$dir/FakeLosslessKiller.exe"
+          Copy-Item gui/README.md,gui/CHANGELOG.md,LICENSE,gui/Cargo.lock $dir
+          New-Item -ItemType Directory "$dir/assets" | Out-Null
+          Copy-Item gui/assets/flk.png "$dir/assets/flk.png"
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path "$dir/FakeLosslessKiller.exe").Path)
+          if (!$icon) { throw "EXE icon extraction failed" }
+          $icon.Dispose()
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $dir.zip" | Set-Content -Encoding ascii SHA256SUMS
+          "ASSET=$dir.zip" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: |
+            ${{ env.ASSET }}
+            SHA256SUMS
+          if-no-files-found: error
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: release
+      - name: Verify artifacts and fast-forward master
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c SHA256SUMS && unzip -tq *.zip)
+          git fetch origin master
+          git merge-base --is-ancestor origin/master HEAD
+          git push origin HEAD:master
+      - name: Publish new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#release/}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Fake Lossless Killer GUI ${tag#gui-v}" --notes-file gui/CHANGELOG.md release/*.zip release/SHA256SUMS
+          gh release view "$tag" --json tagName,assets,url
+      - name: Clean up merged test and release branches
+        run: |
+          set -euo pipefail
+          for branch in test/gui "$GITHUB_REF_NAME"; do
+            ref="refs/heads/$branch"
+            remote=$(git ls-remote origin "$ref" | cut -f1)
+            if [ -n "$remote" ]; then
+              git fetch origin "$ref"
+              if git merge-base --is-ancestor "$remote" HEAD; then
+                git push --force-with-lease="$ref:$remote" origin ":$ref"
+              fi
+            fi
+          done

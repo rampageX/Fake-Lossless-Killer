@@ -1,4 +1,12 @@
-# lossless-checker
+# Fake Lossless Killer · Windows 图形界面
+
+<img src="gui/assets/flk.png" width="96" alt="FLK Logo">
+
+[Windows x64 下载](https://github.com/rampageX/Fake-Lossless-Killer/releases) · [GUI 使用说明](gui/README.md) · [更新日志](gui/CHANGELOG.md)
+
+原生 GUI 支持递归专辑筛查、目录验证缓存、历史结果、外置 [Spek](https://github.com/rampageX/spek/releases) 复核及明确确认后的删除。以下为原有只读 CLI 的技术说明。
+
+# lossless-checker CLI
 
 [English](./README.md)
 
