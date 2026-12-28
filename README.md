@@ -10,12 +10,14 @@ Native GUI for recursive album screening, directory verification cache, historic
 
 | Page | Purpose and actions |
 |---|---|
-| Current results (当前分析结果) | Review pending suspicious directories; expand tracks, open Spek, mark, confirm false positives, delete, save or clear the list. |
+| Current results (当前分析结果) | Review pending suspicious directories; expand tracks, open Spek, mark or confirm false positives for an album or its immediate parent, move, delete, save or clear the list. |
 | History (历史分析列表) | Load or merge saved results (same work directory), rename/edit notes, or recycle saved reports without deleting music. |
-| Marked (已标记目录) | Manage directories renamed with the real `☠ ` prefix. Reset removes the prefix and restores unchanged verified results to pending. |
-| False Positive (误报目录) | Manage manually cleared directories without changing their names. Reset cancels the confirmation and restores unchanged verified results to pending. |
+| Marked (已标记目录) | Manage directories renamed with the real `☠ ` prefix. Move directories or reset them; Reset removes the prefix and restores unchanged verified results to pending. |
+| False Positive (误报目录) | Manage manually cleared directories without changing their names. Move directories or reset them; Reset cancels the confirmation and restores unchanged verified results to pending. |
 
 Mark and False Positive move successfully reviewed directories out of pending results. Both management pages support selection, batch Reset, track expansion and Spek. Right-click menus provide single-directory actions. Deletion is separate and requires explicit confirmation; Recycle Bin is the default. Managed records and path changes are stored automatically. Changed or unverifiable results require re-analysis after Reset.
+
+Parent review groups the immediate parent and its albums in one record, excluding the work root. All three directory pages support **Move to…**, including batch and context-menu actions. Destinations may be outside the work directory: management state and saved paths follow the move. Cross-volume moves verify content before source cleanup, and never overwrite existing targets. Changed or new albums in false-positive groups are not silently accepted.
 
 See the [GUI guide](gui/README.md) for every button, cache behavior, safeguards, and scan settings. The detector is heuristic; verify suspicious audio before deleting.
 

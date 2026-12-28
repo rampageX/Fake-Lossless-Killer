@@ -1,4 +1,13 @@
-# Fake Lossless Killer GUI 1.1.0
+# Fake Lossless Killer GUI 1.2.0
+
+- Added parent-directory Mark and False Positive actions to manage an entire series as one expandable record, with confirmation of affected albums and protection of the work root.
+- Added Move to… on current results, marked and false-positive pages, including batch selection and context menus.
+- Supports destinations outside the original work directory while preserving review state, pending results, and managed history references.
+- Cross-volume transfers stage and verify copied file contents and timestamps before removing verified source files; existing destinations are never overwritten.
+- New or changed albums in false-positive series are eligible for re-analysis, including series moved outside the work directory. Reset restores valid earlier results.
+- Updated bilingual README and GUI guide. Detection engine unchanged.
+
+## Fake Lossless Killer GUI 1.1.0
 
 - Added separate Marked (已标记目录) and False Positive (误报目录) pages alongside current results and history.
 - Mark renames a folder with a skull prefix; False Positive records manual confirmation without changing files. Successfully handled directories leave the pending list.
