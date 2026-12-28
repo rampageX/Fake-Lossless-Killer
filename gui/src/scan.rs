@@ -55,7 +55,8 @@ pub enum Event {
     Plan { root: PathBuf, dirs: usize, files: usize, cached: usize },
     Cached { path: PathBuf, marker: Marker },
     Cleared(PathBuf),
-    ListLoaded { result: Result<ResultList, String>, merge: bool },
+    ListLoaded { result: Result<ResultList, String>, merge: bool, suppressed: Vec<PathBuf> },
+    FalsePositives { confirmed: Vec<PathBuf>, errors: Vec<String> },
     HistoryUpdated { result: Result<HistoryCatalog, String>, message: String },
     Marked,
     Progress,
@@ -190,6 +191,11 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
                 if !single { stack.extend(children.into_iter().rev()); }
                 if !rows.is_empty() {
                     let sig = signature(&stamps);
+                    if !bypass && !single && cache.false_positives.get(&dir).is_some_and(|m|Some(m)==sig.as_ref()) {
+                        hits.push((dir, Marker { signature: sig.unwrap(), rule:rule.clone(), matched:false }));
+                        continue;
+                    }
+                    cache.false_positives.remove(&dir);
                     if !bypass && !single {
                         if let Some(marker) = cache.entries.get(&dir).filter(|m| Some(&m.signature) == sig.as_ref() && m.rule == rule) {
                             hits.push((dir, marker.clone()));
@@ -203,6 +209,7 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
                     plans.push((dir, rows, stamps, indices, sig));
                 } else {
                     cache.entries.remove(&dir);
+                    cache.false_positives.remove(&dir);
                     empty.push(dir);
                 }
             }
@@ -275,6 +282,25 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
         if !errors.contains(&message){errors.push(message);}
     }
     Ok(errors)
+}
+// Confirm a live direct directory without changing any audio or folder names.
+pub fn live_signature(root:&Path,path:&Path)->Result<String,String>{
+    if !path.starts_with(root) || fs::canonicalize(root).ok().as_deref()!=Some(root)
+        || fs::canonicalize(path).ok().as_deref()!=Some(path) {
+        return Err("目录不存在、已移动或超出工作范围".into());
+    }
+    let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !meta.is_dir() || reparse(&meta){return Err("目录不是普通文件夹".into());}
+    let (rows,stamps,_)=list(path).map_err(|e|e.to_string())?;
+    if rows.is_empty(){return Err("目录没有可识别音频".into());}
+    signature(&stamps).ok_or_else(||"无法读取音频修改时间".into())
+}
+pub fn confirm_false_positive(root:&Path,folder:&Folder)->Result<String,String>{
+    let sig=live_signature(root,&folder.path)?;
+    if let Some(old)=folder.snapshot.as_ref().and_then(|s|signature(s)){
+        if old!=sig {return Err("音频目录已变化，请重新扫描".into());}
+    }
+    Ok(sig)
 }
 pub const MARK_PREFIX: &str = "☠ ";
 pub fn is_marked(path: &Path) -> bool {
@@ -546,6 +572,45 @@ mod tests {
         let f=ResultList::load(&path).unwrap().folders.remove(0);
         assert!(!deletable(&root,&f));
         assert!(f.rows[0].inspection.is_some());
+    }
+    #[test] fn manual_false_positives_survive_modes_and_history_but_not_changes_or_bypass() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");
+        fs::create_dir_all(root.join("album")).unwrap();
+        let root=root.canonicalize().unwrap();
+        let album=root.join("album");
+        tone(&album.join("a.wav"),10000.0);
+        let cache_path=tmp.path().join("cache.json");
+        let quick=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let full=Options{quick:false,..quick};
+        let scan=|opts,bypass|{
+            let (tx,rx)=std::sync::mpsc::channel();
+            assert!(run(root.clone(),None,opts,false,&AtomicBool::new(false),&tx,Some(&cache_path),bypass).unwrap().is_empty());
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let f=scan(quick,false).into_iter().find_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).unwrap();
+        let confirm=|f:&Folder|{
+            let mut c=Cache::load(&cache_path).unwrap();
+            c.entries.remove(&f.path);
+            c.false_positives.insert(f.path.clone(),confirm_false_positive(&root,f).unwrap());
+            c.save(&cache_path).unwrap();
+        };
+        confirm(&f);
+        let mut report=ResultList::new(root.clone(),vec![f.clone()]);
+        let c=Cache::load(&cache_path).unwrap();
+        assert_eq!(c.suppress_confirmed(&mut report),vec![album.clone()]);
+        assert!(report.folders.is_empty());
+        assert!(scan(full,false).iter().any(|e|matches!(e,Event::Cached{marker,..} if !marker.matched)));
+        assert!(!scan(quick,false).iter().any(|e|matches!(e,Event::Progress)));
+        let f=scan(full,true).into_iter().find_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).unwrap();
+        assert!(!Cache::load(&cache_path).unwrap().false_positives.contains_key(&album));
+        confirm(&f);
+        tone(&album.join("b.wav"),10000.0);
+        assert!(confirm_false_positive(&root,&f).is_err());
+        let mut report=ResultList::new(root.clone(),vec![f]);
+        assert!(Cache::load(&cache_path).unwrap().suppress_confirmed(&mut report).is_empty());
+        assert!(scan(full,false).iter().any(|e|matches!(e,Event::Folder(_))));
+        assert!(!Cache::load(&cache_path).unwrap().false_positives.contains_key(&album));
     }
     #[test] fn marking_loaded_results_and_paths() {
         let tmp=tempfile::tempdir().unwrap();

@@ -51,9 +51,11 @@ pub struct Cache {
     schema: u32,
     engine: String,
     pub entries: BTreeMap<PathBuf, Marker>,
+    #[serde(default)]
+    pub false_positives: BTreeMap<PathBuf, String>,
 }
 impl Default for Cache {
-    fn default() -> Self { Self { schema: SCHEMA, engine: ENGINE.into(), entries: BTreeMap::new() } }
+    fn default() -> Self { Self { schema: SCHEMA, engine: ENGINE.into(), entries: BTreeMap::new(), false_positives: BTreeMap::new() } }
 }
 impl Cache {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -63,10 +65,18 @@ impl Cache {
             Err(e) => return Err(e.to_string()),
         };
         let cache: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-        if cache.schema != SCHEMA || cache.engine != ENGINE { Ok(Self::default()) } else { Ok(cache) }
+        if cache.schema != SCHEMA { Ok(Self::default()) } else if cache.engine != ENGINE {
+            Ok(Self { false_positives: cache.false_positives, ..Self::default() })
+        } else { Ok(cache) }
     }
     pub fn remap(&mut self, moves:&[(PathBuf,PathBuf)]) {
         for (from,to) in moves {
+            let keys:Vec<_>=self.false_positives.keys().filter(|p|p.starts_with(from)).cloned().collect();
+            for key in keys {
+                if let Some(sig)=self.false_positives.remove(&key) {
+                    self.false_positives.insert(crate::scan::remap_path(&key,from,to),sig);
+                }
+            }
             let keys:Vec<_>=self.entries.keys().filter(|p|p.starts_with(from)).cloned().collect();
             for key in keys {
                 if let Some(marker)=self.entries.remove(&key) {
@@ -74,6 +84,17 @@ impl Cache {
                 }
             }
         }
+    }
+    pub fn suppress_confirmed(&self, list:&mut ResultList)->Vec<PathBuf>{
+        let root=&list.root;
+        let mut suppressed=vec![];
+        list.folders.retain(|f|{
+            let exclude=self.false_positives.get(&f.path).is_some_and(|sig|
+                crate::scan::live_signature(root,&f.path).is_ok_and(|live|&live==sig));
+            if exclude{suppressed.push(f.path.clone());}
+            !exclude
+        });
+        suppressed
     }
     pub fn save(&self, path: &Path) -> Result<(), String> { write_json(path, self) }
 }

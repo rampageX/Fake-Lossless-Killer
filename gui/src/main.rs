@@ -49,7 +49,7 @@ struct App {
     results: BTreeMap<PathBuf, Folder>, selected: BTreeSet<PathBuf>, expanded: BTreeSet<PathBuf>,
     rx: Option<Receiver<Event>>, cancel: Arc<AtomicBool>, busy: bool, deleting: bool,
     total: usize, done: usize, dirs: usize, cached: usize, marked: usize, missing_cached: BTreeMap<PathBuf,persistence::Marker>, scanning: bool, status: String, disk: String, errors: Vec<String>, show_errors: bool,
-    confirm: bool, confirm_mark: bool, permanent: bool, typed: String,
+    confirm: bool, confirm_mark: bool, confirm_false: bool, permanent: bool, typed: String,
     pending_list_delete: Option<persistence::HistoryRow>, confirm_clear: bool,
     history_page: bool, history: Vec<persistence::HistoryRow>, history_errors: Vec<String>, history_edit: Option<persistence::HistoryRow>,
 }
@@ -72,7 +72,7 @@ impl App {
         Self { cfg, root: None, results: BTreeMap::new(), selected: BTreeSet::new(), expanded: BTreeSet::new(),
             rx: None, cancel: Arc::new(AtomicBool::new(false)), busy: false, deleting: false, total: 0, done: 0, dirs: 0, cached: 0, marked: 0, missing_cached: BTreeMap::new(), scanning: false,
             status: "请选择工作目录".into(), disk: "待识别".into(), errors: vec![], show_errors: false,
-            confirm: false, confirm_mark: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false, history_page:false, history:vec![],history_errors:vec![],history_edit:None }
+            confirm: false, confirm_mark: false, confirm_false: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false, history_page:false, history:vec![],history_errors:vec![],history_edit:None }
     }
     fn options(&self, full: bool) -> Options {
         Options { quick: self.cfg.quick && !full, samples: self.cfg.samples.clamp(1,1000),
@@ -168,8 +168,15 @@ impl App {
                     self.status=format!("已标记 {} 个目录，已有标记 {} 个，错误 {}",moves.len(),skipped,self.errors.len());
                     self.busy=false;self.deleting=false;self.rx=None;break;
                 }
-                Event::ListLoaded {result,merge}=>{
-                    match result.and_then(|list| self.apply_list(list,merge)) {Ok(())=>self.history_page=false,Err(e)=>self.status=format!("载入列表失败: {e}")}
+                Event::FalsePositives {confirmed,errors}=>{
+                    let count=confirmed.len();
+                    for p in confirmed{self.remove_result(&p);}
+                    self.selected.clear();self.errors=errors;
+                    self.status=format!("已确认误报 {count} 个目录，错误 {}",self.errors.len());
+                    self.busy=false;self.rx=None;break;
+                }
+                Event::ListLoaded {result,merge,suppressed}=>{
+                    match result.and_then(|list| {self.apply_list(list,merge)?;let count=suppressed.len();for p in suppressed{self.remove_result(&p);}if count>0{self.status.push_str(&format!(" · 已排除误报 {count} 个"));}Ok(())}) {Ok(())=>self.history_page=false,Err(e)=>self.status=format!("载入列表失败: {e}")}
                     self.busy=false;self.rx=None;break;
                 }
                 Event::HistoryUpdated {result,message}=>{
@@ -236,7 +243,16 @@ impl App {
         self.history_job(move|dir|persistence::save_history(dir,list).map(|_|"已保存到历史分析列表".into()));
     }
     fn load_list(&mut self, path: PathBuf, merge: bool) {
-        self.list_job(move||Event::ListLoaded {result:persistence::load_history(&persistence::history_dir(),&path),merge});
+        self.list_job(move||{
+            let mut suppressed=vec![];
+            let result=persistence::load_history(&persistence::history_dir(),&path).map(|mut list|{
+                if let Ok(cache)=persistence::Cache::load(&persistence::beside_exe("FLK.cache.json")){
+                    suppressed=cache.suppress_confirmed(&mut list);
+                }
+                list
+            });
+            Event::ListLoaded {result,merge,suppressed}
+        });
     }
     fn history_ui(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{
@@ -286,6 +302,36 @@ impl App {
     fn selected_deletable(&self)->Vec<PathBuf>{
         let Some(root)=self.root.as_ref() else{return vec![];};
         self.selected.iter().filter(|p|self.results.get(*p).is_some_and(|f|scan::deletable(root,f))).cloned().collect()
+    }
+    fn false_selected(&mut self){
+        let Some(root)=self.root.clone() else{return;};
+        let folders:Vec<_>=self.selected.iter().filter_map(|p|self.results.get(p).cloned()).collect();
+        self.confirm_false=false;self.busy=true;self.scanning=false;self.deleting=false;
+        self.status="正在保存人工确认…".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        std::thread::spawn(move||{
+            let path=persistence::beside_exe("FLK.cache.json");
+            let mut confirmed=vec![];let mut errors=vec![];
+            match persistence::Cache::load(&path){
+                Ok(mut cache)=>{
+                    for f in folders{
+                        match scan::confirm_false_positive(&root,&f){
+                            Ok(sig)=>{
+                                cache.entries.remove(&f.path);
+                                cache.false_positives.insert(f.path.clone(),sig);
+                                confirmed.push(f.path);
+                            }
+                            Err(e)=>errors.push(format!("{}: {e}",friendly(&f.path))),
+                        }
+                    }
+                    if !confirmed.is_empty(){
+                        if let Err(e)=cache.save(&path){confirmed.clear();errors.push(format!("保存误报记录失败: {e}"));}
+                    }
+                }
+                Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
+            }
+            let _=tx.send(Event::FalsePositives{confirmed,errors});
+        });
     }
     fn mark_selected(&mut self){
         let Some(root)=self.root.clone() else{return;};
@@ -338,7 +384,7 @@ impl App {
                 match persistence::Cache::load(&cache_path) {
                     Ok(mut c)=>{
                         let mut changed=false;
-                        for p in &removed {changed |= c.entries.remove(p).is_some();}
+                        for p in &removed {changed |= c.entries.remove(p).is_some();changed |= c.false_positives.remove(p).is_some();}
                         if changed {if let Err(e)=c.save(&cache_path){errors.push(format!("更新验证缓存失败: {e}"));}}
                     }
                     Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
@@ -377,7 +423,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("setup").show(ctx,|ui|{
             ui.add_space(5.0);
             ui.horizontal(|ui|{
-                let active=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none() && self.history_edit.is_none();
+                let active=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && self.history_edit.is_none();
                 if ui.add_enabled(active,egui::SelectableLabel::new(!self.history_page,"当前分析结果")).clicked(){self.history_page=false;}
                 if ui.add_enabled(active,egui::SelectableLabel::new(self.history_page,"历史分析列表")).clicked() && !self.history_page {
                     self.history_page=true;self.refresh_history();
@@ -395,7 +441,7 @@ impl eframe::App for App {
                 });
                 return;
             }
-            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
+            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
                 ui.horizontal(|ui|{
                     ui.label("工作目录");
                     let width=(ui.available_width()-80.0).max(100.0);
@@ -423,7 +469,7 @@ impl eframe::App for App {
                 });
             });
             ui.horizontal(|ui|{
-                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none() && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
+                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
                 if ui.add_enabled(self.scanning && !self.cancel.load(Ordering::Relaxed),egui::Button::new("停止")).clicked(){
                     self.cancel.store(true,Ordering::Relaxed);self.status="正在停止，等待当前文件完成…".into();
                 }
@@ -458,11 +504,11 @@ impl eframe::App for App {
                 let root=self.root.as_ref();
                 let all:Vec<_>=self.results.keys().cloned().collect();
                 let mut checked=!all.is_empty() && all.iter().all(|p|self.selected.contains(p));
-                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none() && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选")).changed(){
+                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选")).changed(){
                     if checked{self.selected.extend(all);}else{self.selected.clear();}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    let enabled=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none();
+                    let enabled=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none();
                     let count=self.selected_deletable().len();
                     if ui.add_enabled(enabled && count>0,egui::Button::new(format!("删除 ({count})")).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
                         self.confirm=true;self.permanent=false;self.typed.clear();
@@ -470,9 +516,10 @@ impl eframe::App for App {
                     if ui.add_enabled(enabled && self.selected.iter().any(|p|self.results.get(p).is_some_and(|f|root.is_some_and(|r|scan::markable(r,f)))),egui::Button::new(format!("标记 ({})",self.selected.len()))).clicked(){
                         self.confirm_mark=true;
                     }
+                    if ui.add_enabled(enabled && !self.selected.is_empty(),egui::Button::new(format!("误报 ({})",self.selected.len()))).clicked(){self.confirm_false=true;}
                 });
             });
-            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
+            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(self.root.is_some(),egui::Button::new("保存分析结果列表")).clicked(){self.save_list();}
                     if ui.add_enabled(!self.results.is_empty(),egui::Button::new("清空列表")).clicked(){self.confirm_clear=true;}
@@ -507,7 +554,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui|{
                             let can=self.root.as_ref().is_some_and(|r|scan::deletable(r,f));
                             let mut checked=self.selected.contains(p);
-                            if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Checkbox::without_text(&mut checked)).changed(){
+                            if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Checkbox::without_text(&mut checked)).changed(){
                                 if checked{self.selected.insert(p.clone());}else{self.selected.remove(p);}
                             }
                             if ui.small_button(if self.expanded.contains(p){"▾"}else{"▸"}).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){
@@ -526,8 +573,8 @@ impl eframe::App for App {
                             if resp.clicked(){if !self.expanded.remove(p){self.expanded.insert(p.clone());}}
                             resp.on_hover_text(friendly(p)).context_menu(|ui|{
                                 if ui.button("打开目录").clicked(){action=Some(Action::Open(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Button::new(if f.quick{"补做完整分析"}else{"重新完整分析"})).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_clear && self.pending_list_delete.is_none() && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Button::new(if f.quick{"补做完整分析"}else{"重新完整分析"})).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
                                 if !can {ui.weak("根目录、含子目录或链接目录、未核对的历史结果不可删除");}
                             });
                             ui.add_sized([155.0,22.0],egui::Label::new(egui::RichText::new(format!("{} {}/{} · {:.0}%",if f.quick{"采样"}else{"完整"},f.fake,f.denominator(),f.ratio())).color(egui::Color32::LIGHT_RED)));
@@ -569,6 +616,16 @@ impl eframe::App for App {
                 ui.horizontal(|ui|{
                     if ui.button("取消").clicked(){self.confirm_mark=false;}
                     if ui.button("标记").clicked(){self.mark_selected();}
+                });
+            });
+        }
+        if self.confirm_false {
+            egui::Window::new("确认误报").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label(format!("将 {} 个选中目录标记为人工确认的误报？",self.selected.len()));
+                ui.weak("不改名、不删文件；移出结果列表。音频变化或跳过缓存重扫后重新判定。");
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.confirm_false=false;}
+                    if ui.button("确认误报").clicked(){self.false_selected();}
                 });
             });
         }
