@@ -405,6 +405,7 @@ impl App {
                         if label.clicked(){if !self.review_expanded.remove(p){self.review_expanded.insert(p.clone());}}
                         label.on_hover_text(friendly(p)).context_menu(|ui|{
                             if ui.button("打开目录").clicked(){*action=Some(Action::Open(p.clone()));ui.close_menu();}
+                            if ui.add_enabled(enabled,egui::Button::new("重置此目录")).clicked(){*action=Some(Action::Reset(p.clone()));ui.close_menu();}
                         });
                         ui.weak(format!("{} 首",f.rows.len()));
                     });
@@ -460,7 +461,7 @@ impl Drop for App {
         if let Ok(data)=serde_json::to_vec_pretty(&self.cfg) { let _=fs::write(config_path(),data); }
     }
 }
-enum Action { Full(PathBuf), Open(PathBuf), Spek(PathBuf), Delete(PathBuf) }
+enum Action { Full(PathBuf), Open(PathBuf), Spek(PathBuf), Delete(PathBuf), Mark(PathBuf), FalsePositive(PathBuf), Reset(PathBuf) }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -628,7 +629,11 @@ impl eframe::App for App {
                             resp.on_hover_text(friendly(p)).context_menu(|ui|{
                                 if ui.button("打开目录").clicked(){action=Some(Action::Open(p.clone()));ui.close_menu();}
                                 if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Button::new(if f.quick{"补做完整分析"}else{"重新完整分析"})).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
+                                let enabled=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none();
+                                let markable=self.root.as_ref().is_some_and(|r|scan::markable(r,f));
+                                if ui.add_enabled(enabled && markable,egui::Button::new("标记此目录")).clicked(){action=Some(Action::Mark(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(enabled,egui::Button::new("误报此目录")).clicked(){action=Some(Action::FalsePositive(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(enabled && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
                                 if !can {ui.weak("根目录、含子目录或链接目录、未核对的历史结果不可删除");}
                             });
                             ui.add_sized([155.0,22.0],egui::Label::new(egui::RichText::new(format!("{} {}/{} · {:.0}%",if f.quick{"采样"}else{"完整"},f.fake,f.denominator(),f.ratio())).color(egui::Color32::LIGHT_RED)));
@@ -644,6 +649,9 @@ impl eframe::App for App {
             Some(Action::Open(p))=>{if let Err(e)=Command::new("explorer.exe").arg(friendly(&p)).spawn(){self.status=e.to_string();}},
             Some(Action::Spek(p))=>self.launch(&p),
             Some(Action::Delete(p))=>{self.selected.clear();self.selected.insert(p);self.confirm=true;self.permanent=false;self.typed.clear();},
+            Some(Action::Mark(p))=>{self.selected.clear();self.selected.insert(p);self.confirm_mark=true;},
+            Some(Action::FalsePositive(p))=>{self.selected.clear();self.selected.insert(p);self.confirm_false=true;},
+            Some(Action::Reset(p))=>{self.review_selected.clear();self.review_selected.insert(p);self.confirm_reset=true;},
             None=>{}
         };
         if self.confirm {
