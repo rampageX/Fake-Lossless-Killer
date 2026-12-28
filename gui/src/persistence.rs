@@ -65,6 +65,16 @@ impl Cache {
         let cache: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
         if cache.schema != SCHEMA || cache.engine != ENGINE { Ok(Self::default()) } else { Ok(cache) }
     }
+    pub fn remap(&mut self, moves:&[(PathBuf,PathBuf)]) {
+        for (from,to) in moves {
+            let keys:Vec<_>=self.entries.keys().filter(|p|p.starts_with(from)).cloned().collect();
+            for key in keys {
+                if let Some(marker)=self.entries.remove(&key) {
+                    self.entries.insert(crate::scan::remap_path(&key,from,to),marker);
+                }
+            }
+        }
+    }
     pub fn save(&self, path: &Path) -> Result<(), String> { write_json(path, self) }
 }
 #[derive(Serialize, Deserialize)]
@@ -225,6 +235,38 @@ pub fn edit_history(dir:&Path,path:&Path,name:&str,note:&str)->Result<(),String>
     list.history=Some(meta);
     // Keep the original result payload and saved time; change only the visible name/note.
     list.save(path)
+}
+// Rewrite only path references in managed history; keep original results, dates and notes.
+pub fn remap_history(dir:&Path,moves:&[(PathBuf,PathBuf)]) -> Vec<String> {
+    if moves.is_empty(){return vec![];}
+    let entries=match fs::read_dir(dir) {
+        Ok(v)=>v,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return vec![],
+        Err(e)=>return vec![format!("读取历史列表失败: {e}")],
+    };
+    let mut errors=vec![];
+    for entry in entries {
+        let path=match entry {Ok(e)=>e.path(),Err(e)=>{errors.push(e.to_string());continue;}};
+        if !is_result_path(&path){continue;}
+        let result=(||->Result<(),String>{
+            managed_file(dir,&path)?;
+            let mut list=ResultList::read_raw(&path)?;
+            let mut changed=false;
+            for (from,to) in moves {
+                let root=crate::scan::remap_path(&list.root,from,to);
+                if root!=list.root {list.root=root;changed=true;}
+                for f in &mut list.folders {changed |= crate::scan::remap_folder(f,from,to);}
+            }
+            if changed {
+                let unique:std::collections::BTreeSet<_>=list.folders.iter().map(|f|&f.path).collect();
+                if unique.len()!=list.folders.len(){return Err("历史路径冲突，原记录未覆盖".into());}
+                list.save(&path)?;
+            }
+            Ok(())
+        })();
+        if let Err(e)=result{errors.push(format!("更新历史列表 {}: {e}",path.display()));}
+    }
+    errors
 }
 pub fn delete_history(dir:&Path,path:&Path)->Result<(),String>{
     managed_file(dir,path)?;

@@ -62,6 +62,7 @@ pub enum Event {
     Folder(Folder),
     Done { cancelled: bool, errors: Vec<String> },
     Deleted { removed: Vec<PathBuf>, errors: Vec<String> },
+    Renamed { moves: Vec<(PathBuf,PathBuf)>, skipped: usize, errors: Vec<String> },
 }
 fn reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() { return true; }
@@ -274,6 +275,60 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
         if !errors.contains(&message){errors.push(message);}
     }
     Ok(errors)
+}
+pub const MARK_PREFIX: &str = "☠ ";
+pub fn is_marked(path: &Path) -> bool {
+    path.file_name().is_some_and(|n|n.to_string_lossy().starts_with('☠'))
+}
+pub fn remap_path(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    match path.strip_prefix(from) {
+        Ok(tail) if tail.as_os_str().is_empty()=>to.to_path_buf(),
+        Ok(tail)=>to.join(tail),
+        Err(_)=>path.to_path_buf(),
+    }
+}
+pub fn remap_folder(folder: &mut Folder, from: &Path, to: &Path) -> bool {
+    let mut changed=false;
+    if folder.path.starts_with(from) {
+        folder.path=remap_path(&folder.path,from,to);
+        for row in &mut folder.rows { row.path=remap_path(&row.path,from,to); }
+        changed=true;
+    } else if from.parent()==Some(folder.path.as_path()) {
+        // A renamed child changes the deletion snapshot of its immediate parent.
+        folder.snapshot=None;
+        changed=true;
+    }
+    changed
+}
+pub fn markable(root: &Path, folder: &Folder) -> bool {
+    folder.matches && folder.path!=root && folder.path.starts_with(root)
+}
+pub fn mark_folder(root: &Path, folder: &Folder) -> Result<Option<PathBuf>,String> {
+    if !markable(root,folder) {return Err("禁止标记工作根目录或范围外目录".into());}
+    let path=&folder.path;
+    if fs::canonicalize(root).ok().as_deref()!=Some(root)
+        || fs::canonicalize(path).ok().as_ref()!=Some(path) {
+        return Err("目录不存在或已被移动/重定向".into());
+    }
+    let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !meta.is_dir() || reparse(&meta) {return Err("禁止标记链接或非普通目录".into());}
+    if is_marked(path) {return Ok(None);}
+    // A loaded old report may have no deletion snapshot. Marking is a reversible
+    // rename, not deletion; when a snapshot exists, reject changed audio metadata.
+    if let Some(old)=folder.snapshot.as_ref().and_then(|s|signature(s)) {
+        let (_, current, _)=list(path).map_err(|e|e.to_string())?;
+        if signature(&current).as_ref()!=Some(&old) {return Err("音频目录已变化，请重新扫描后标记".into());}
+    }
+    let mut name=std::ffi::OsString::from(MARK_PREFIX);
+    name.push(path.file_name().ok_or("无效目录名称")?);
+    let to=path.with_file_name(name);
+    match fs::symlink_metadata(&to) {
+        Ok(_)=>return Err("同名标记目录已存在，不会覆盖".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.to_string()),
+    }
+    fs::rename(path,&to).map_err(|e|e.to_string())?;
+    Ok(Some(to))
 }
 pub fn deletable(root: &Path, f: &Folder) -> bool {
     f.matches && f.path != root && f.path.starts_with(root)
@@ -491,6 +546,53 @@ mod tests {
         let f=ResultList::load(&path).unwrap().folders.remove(0);
         assert!(!deletable(&root,&f));
         assert!(f.rows[0].inspection.is_some());
+    }
+    #[test] fn marking_loaded_results_and_paths() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");
+        let dir=root.join("album");
+        let child=dir.join("disc");
+        fs::create_dir_all(&child).unwrap();
+        let root=root.canonicalize().unwrap();
+        let dir=root.join("album");
+        let child=dir.join("disc");
+        tone(&dir.join("a.wav"),10000.0);
+        tone(&child.join("b.wav"),10000.0);
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let cpath=tmp.path().join("cache.json");
+        let (tx,rx)=std::sync::mpsc::channel();
+        run(root.clone(),None,opts,false,&AtomicBool::new(false),&tx,Some(&cpath),false).unwrap();
+        let folders:Vec<_>=rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect();
+        assert_eq!(folders.len(),2);
+        let history=tmp.path().join("history");
+        let report=crate::persistence::save_history(&history,ResultList::new(root.clone(),folders)).unwrap();
+        let mut loaded=crate::persistence::load_history(&history,&report).unwrap().folders;
+        let f=loaded.iter().find(|f| f.path==child).unwrap();
+        // A destination collision is safe, even if the destination is empty.
+        let collision=dir.join("☠ disc");
+        fs::create_dir(&collision).unwrap();
+        assert!(mark_folder(&root,f).is_err());
+        fs::remove_dir(&collision).unwrap();
+        let to=mark_folder(&root,f).unwrap().unwrap();
+        assert_eq!(to,collision);
+        let mut moves=vec![(child.clone(),to.clone())];
+        for f in &mut loaded{remap_folder(f,&child,&to);}
+        let f=loaded.iter().find(|f|f.path==to).unwrap();
+        assert_eq!(mark_folder(&root,f).unwrap(),None);
+        assert!(f.rows[0].path.exists());
+        assert!(deletable(&root,f));
+        let f=loaded.iter().find(|f|f.path==dir).unwrap();
+        let parent_to=mark_folder(&root,f).unwrap().unwrap();
+        moves.push((dir.clone(),parent_to.clone()));
+        let mut cache=Cache::load(&cpath).unwrap();
+        cache.remap(&moves);
+        assert!(cache.entries.contains_key(&parent_to.join("☠ disc")));
+        assert!(!cache.entries.contains_key(&child));
+        assert!(crate::persistence::remap_history(&history,&moves).is_empty());
+        let reloaded=crate::persistence::load_history(&history,&report).unwrap();
+        assert!(reloaded.folders.iter().all(|f|f.path.exists() && f.rows.iter().all(|r|r.path.exists())));
+        assert!(reloaded.folders.iter().any(|f|f.path==parent_to.join("☠ disc")));
+        assert_eq!(reloaded.folders.len(),2);
     }
     #[test] fn deletion_guards() {
         let tmp = tempfile::tempdir().unwrap();
