@@ -1,0 +1,330 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod scan;
+mod storage;
+
+use eframe::egui;
+use lossless_checker::Finding;
+use scan::{Event, Folder, Options};
+use serde::{Deserialize, Serialize};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver}}, time::Duration};
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Config {
+    root: String, spek: String, quick: bool, samples: usize, threshold: u32,
+    narrowed: bool, upsampled: bool, auto: bool, jobs: usize,
+    width: f32, height: f32,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self { root: String::new(), spek: String::new(), quick: true, samples: 3, threshold: 80,
+            narrowed: false, upsampled: false, auto: true, jobs: 2, width: 1120.0, height: 760.0 }
+    }
+}
+fn config_path() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("FakeLosslessKiller.json")))
+        .unwrap_or_else(|| PathBuf::from("FakeLosslessKiller.json"))
+}
+fn load() -> Config { fs::read(config_path()).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default() }
+fn friendly(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") { format!(r"\\{rest}") }
+    else { s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned() }
+}
+fn finding(f: Finding) -> &'static str {
+    match f {
+        Finding::Clean => "无告警", Finding::Narrowed => "高频收窄", Finding::Suspect => "高度可疑",
+        Finding::Upsampled => "疑似升频", Finding::DsdPass => "DSD 通过", Finding::DsdSuspicious => "DSD 可疑",
+        Finding::KnownLossy => "已知有损", Finding::Unknown => "证据不足", Finding::Error => "解码失败",
+    }
+}
+fn size(bytes: u64) -> String {
+    if bytes >= 1<<30 { format!("{:.2} GiB", bytes as f64 / (1u64<<30) as f64) }
+    else { format!("{:.1} MiB", bytes as f64 / (1u64<<20) as f64) }
+}
+struct App {
+    cfg: Config, root: Option<PathBuf>,
+    results: BTreeMap<PathBuf, Folder>, selected: BTreeSet<PathBuf>, expanded: BTreeSet<PathBuf>,
+    rx: Option<Receiver<Event>>, cancel: Arc<AtomicBool>, busy: bool, deleting: bool,
+    total: usize, done: usize, dirs: usize, status: String, disk: String, errors: Vec<String>, show_errors: bool,
+    confirm: bool, permanent: bool, typed: String,
+}
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
+        let ctx = &cc.egui_ctx;
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(data) = [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyh.ttf", r"C:\Windows\Fonts\simhei.ttf"]
+            .iter().find_map(|path| fs::read(path).ok()) {
+            fonts.font_data.insert("cjk".to_owned(), egui::FontData::from_owned(data).into());
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().push("cjk".to_owned());
+            fonts.families.entry(egui::FontFamily::Monospace).or_default().push("cjk".to_owned());
+            ctx.set_fonts(fonts);
+        }
+        Self { cfg, root: None, results: BTreeMap::new(), selected: BTreeSet::new(), expanded: BTreeSet::new(),
+            rx: None, cancel: Arc::new(AtomicBool::new(false)), busy: false, deleting: false, total: 0, done: 0, dirs: 0,
+            status: "请选择工作目录".into(), disk: "待识别".into(), errors: vec![], show_errors: false,
+            confirm: false, permanent: false, typed: String::new() }
+    }
+    fn options(&self, full: bool) -> Options {
+        Options { quick: self.cfg.quick && !full, samples: self.cfg.samples.clamp(1,1000),
+            threshold: self.cfg.threshold.clamp(1,100), narrowed: self.cfg.narrowed,
+            upsampled: self.cfg.upsampled, jobs: self.cfg.jobs.clamp(1,32) }
+    }
+    fn start(&mut self, only: Option<PathBuf>) {
+        if self.busy || self.cfg.root.trim().is_empty() { return; }
+        let root = if only.is_some() {
+            let Some(root)=self.root.clone() else { return }; root
+        } else { PathBuf::from(self.cfg.root.trim()) };
+        if only.is_none() { self.results.clear(); self.expanded.clear(); self.root = None; }
+        self.selected.clear();
+        self.total=0; self.done=0; self.dirs=0; self.busy=true; self.deleting=false; self.confirm=false;
+        self.errors.clear(); self.status="正在识别磁盘、枚举音频文件…".into();
+        self.cancel=Arc::new(AtomicBool::new(false));
+        let cancel=self.cancel.clone();
+        let opts=self.options(only.is_some());
+        let auto=self.cfg.auto;
+        let (tx,rx)=mpsc::channel();
+        self.rx=Some(rx);
+        std::thread::spawn(move || {
+            let result=std::panic::catch_unwind(|| scan::run(root,only,opts,auto,&cancel,&tx));
+            let errors=match result { Ok(Ok(e))=>e, Ok(Err(e))=>vec![e], Err(_)=>vec!["扫描线程异常终止".into()] };
+            let _=tx.send(Event::Done { cancelled:cancel.load(Ordering::Relaxed),errors });
+        });
+    }
+    fn collect(&mut self) {
+        for _ in 0..1500 {
+            let event=match self.rx.as_ref().map(|r|r.try_recv()) {
+                Some(Ok(e))=>e,
+                Some(Err(mpsc::TryRecvError::Disconnected))=>{
+                    if self.busy { self.busy=false; self.deleting=false; self.status="后台任务意外中断".into(); }
+                    self.rx=None; break;
+                }
+                _=>break,
+            };
+            match event {
+                Event::Storage(disk,jobs)=>self.disk=format!("{disk} · {jobs} 线程"),
+                Event::Plan {root,dirs,files}=>{self.root=Some(root);self.dirs=dirs;self.total=files;self.status="分析中…".into();}
+                Event::Progress=>self.done+=1,
+                Event::Folder(f)=>{
+                    if f.matches {self.results.insert(f.path.clone(),f);}
+                    else {self.results.remove(&f.path);self.selected.remove(&f.path);self.expanded.remove(&f.path);}
+                }
+                Event::Done {cancelled,errors}=>{
+                    self.busy=false; self.errors=errors;
+                    self.status=if cancelled {"已停止（保留已完成目录）".into()} else if self.errors.is_empty() {"分析完成".into()} else {"分析结束，存在错误".into()};
+                    self.rx=None; break;
+                }
+                Event::Deleted {removed,errors}=>{
+                    let count=removed.len();
+                    for p in removed {self.results.remove(&p);self.expanded.remove(&p);}
+                    self.selected.clear(); self.errors=errors;
+                    self.status=format!("已删除 {count} 个目录，失败 {}",self.errors.len());
+                    self.busy=false; self.deleting=false; self.rx=None; break;
+                }
+            }
+        }
+    }
+    fn delete(&mut self) {
+        let Some(root)=self.root.clone() else {return};
+        let folders:Vec<_>=self.selected.iter().filter_map(|p|self.results.get(p).cloned()).collect();
+        if folders.is_empty() {return;}
+        let permanent=self.permanent;
+        self.confirm=false; self.busy=true; self.deleting=true; self.status="正在删除已核对目录…".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        std::thread::spawn(move || {
+            let mut removed=vec![]; let mut errors=vec![];
+            for f in folders {
+                match scan::delete_folder(&root,&f,permanent) {
+                    Ok(())=>removed.push(f.path),
+                    Err(e)=>errors.push(format!("{}: {e}",friendly(&f.path))),
+                }
+            }
+            let _=tx.send(Event::Deleted {removed,errors});
+        });
+    }
+    fn choose_spek(&mut self) {
+        if let Some(path)=rfd::FileDialog::new().add_filter("Spek", &["exe"]).pick_file() {
+            self.cfg.spek=friendly(&path);
+        }
+    }
+    fn launch(&mut self,path:&Path) {
+        if self.cfg.spek.trim().is_empty() {self.choose_spek();}
+        if self.cfg.spek.trim().is_empty() {return;}
+        if let Err(e)=Command::new(&self.cfg.spek).arg(friendly(path)).spawn() {
+            self.status=format!("Spek 启动失败: {e}");
+        }
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel.store(true,Ordering::Relaxed);
+        if let Ok(data)=serde_json::to_vec_pretty(&self.cfg) { let _=fs::write(config_path(),data); }
+    }
+}
+enum Action { Full(PathBuf), Open(PathBuf), Spek(PathBuf), Delete(PathBuf) }
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.collect();
+        if self.busy {ctx.request_repaint_after(Duration::from_millis(80));}
+        let rect=ctx.input(|i|i.screen_rect());
+        self.cfg.width=rect.width().max(760.0); self.cfg.height=rect.height().max(500.0);
+        egui::TopBottomPanel::top("setup").show(ctx,|ui|{
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.heading("Fake Lossless Killer");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button("Spek 设置").clicked(){self.choose_spek();}
+                    ui.weak(if self.cfg.spek.is_empty() {"未指定 Spek"} else {"Spek 已配置"});
+                });
+            });
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!self.busy,|ui| {
+                ui.horizontal(|ui|{
+                    ui.label("工作目录");
+                    let width=(ui.available_width()-80.0).max(100.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.root).desired_width(width));
+                    if ui.button("浏览…").clicked(){
+                        if let Some(p)=rfd::FileDialog::new().pick_folder(){self.cfg.root=friendly(&p);}
+                    }
+                });
+                ui.horizontal_wrapped(|ui|{
+                    ui.radio_value(&mut self.cfg.quick,true,"快速分析");
+                    ui.add_enabled(self.cfg.quick,egui::DragValue::new(&mut self.cfg.samples).range(1..=1000).prefix("采样 ").suffix(" 首"));
+                    ui.separator();
+                    ui.radio_value(&mut self.cfg.quick,false,"完整分析");
+                    ui.add_enabled(!self.cfg.quick,egui::DragValue::new(&mut self.cfg.threshold).range(1..=100).prefix("阈值 ").suffix("%"));
+                    ui.separator();
+                    ui.checkbox(&mut self.cfg.narrowed,"计入高频收窄");
+                    ui.checkbox(&mut self.cfg.upsampled,"计入疑似升频");
+                });
+                ui.horizontal(|ui|{
+                    ui.checkbox(&mut self.cfg.auto,"自动线程");
+                    ui.add_enabled(!self.cfg.auto,egui::DragValue::new(&mut self.cfg.jobs).range(1..=32).suffix(" 线程"));
+                    ui.weak(&self.disk);
+                });
+            });
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!self.busy && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
+                if ui.add_enabled(self.busy && !self.deleting && !self.cancel.load(Ordering::Relaxed),egui::Button::new("停止")).clicked(){
+                    self.cancel.store(true,Ordering::Relaxed);self.status="正在停止，等待当前文件完成…".into();
+                }
+                ui.label(&self.status);
+                if !self.errors.is_empty() && ui.button(format!("错误 ({})",self.errors.len())).clicked(){self.show_errors=true;}
+            });
+            let ratio=if self.total==0{0.0}else{self.done as f32/self.total as f32};
+            ui.add(egui::ProgressBar::new(ratio.clamp(0.0,1.0)).text(format!("{} / {} 文件 · {} 目录",self.done,self.total,self.dirs)));
+            ui.add_space(4.0);
+        });
+        let mut action=None;
+        egui::CentralPanel::default().show(ctx,|ui|{
+            ui.horizontal(|ui|{
+                ui.heading("Fake 目录");
+                let root=self.root.as_ref();
+                let all:Vec<_>=self.results.values().filter(|f|root.is_some_and(|r|scan::deletable(r,f))).map(|f|f.path.clone()).collect();
+                let mut checked=!all.is_empty() && all.iter().all(|p|self.selected.contains(p));
+                if ui.add_enabled(!self.busy && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选可删除项")).changed(){
+                    if checked{self.selected.extend(all);}else{self.selected.clear();}
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.add_enabled(!self.busy && !self.selected.is_empty(),egui::Button::new(format!("删除所选 ({})",self.selected.len())).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
+                        self.confirm=true;self.permanent=false;self.typed.clear();
+                    }
+                });
+            });
+            ui.separator();
+            if self.results.is_empty() {ui.weak(if self.busy {"等待可疑目录…"} else {"暂无可疑目录"});}
+            let rows:Vec<_>=self.results.iter().flat_map(|(p,f)| {
+                std::iter::once((p,None)).chain((0..if self.expanded.contains(p){f.rows.len()}else{0}).map(move|i|(p,Some(i))))
+            }).collect();
+            egui::ScrollArea::vertical().auto_shrink([false,false]).show_rows(ui,27.0,rows.len(),|ui,range|{
+                for i in range {
+                    let (p,index)=rows[i];
+                    let f=&self.results[p];
+                    if let Some(index)=index {
+                        let r=&f.rows[index];
+                        ui.horizontal(|ui|{
+                            ui.add_space(40.0);
+                            let detail=r.inspection.as_ref().map(|v| {
+                                let hz=v.cutoff_hz.map(|hz|format!(" · {:.1} kHz",hz/1000.0)).unwrap_or_default();
+                                format!("{}{} {}",finding(v.finding),hz,v.detail)
+                            }).unwrap_or_else(||"未检测".into());
+                            let color=if r.inspection.as_ref().is_some_and(|v|f.options.fake(v.finding)){egui::Color32::LIGHT_RED}else{egui::Color32::GRAY};
+                            let w=(ui.available_width()-245.0).max(100.0);
+                            let label=ui.add_sized([w,22.0],egui::Label::new(r.path.file_name().unwrap_or_default().to_string_lossy()).truncate().sense(egui::Sense::click()));
+                            if label.double_clicked(){action=Some(Action::Spek(r.path.clone()));}
+                            label.on_hover_text(friendly(&r.path));
+                            ui.add_sized([145.0,22.0],egui::Label::new(egui::RichText::new(&detail).color(color)).truncate()).on_hover_text(detail);
+                            if ui.small_button("Spek ↗").clicked(){action=Some(Action::Spek(r.path.clone()));}
+                        });
+                    }else{
+                        ui.horizontal(|ui|{
+                            let can=self.root.as_ref().is_some_and(|r|scan::deletable(r,f));
+                            let mut checked=self.selected.contains(p);
+                            if ui.add_enabled(can && !self.busy,egui::Checkbox::without_text(&mut checked)).changed(){
+                                if checked{self.selected.insert(p.clone());}else{self.selected.remove(p);}
+                            }
+                            if ui.small_button(if self.expanded.contains(p){"▾"}else{"▸"}).clicked(){
+                                if !self.expanded.remove(p){self.expanded.insert(p.clone());}
+                            }
+                            let rel=self.root.as_ref().and_then(|r|p.strip_prefix(r).ok()).filter(|v|!v.as_os_str().is_empty()).unwrap_or(p);
+                            let w=(ui.available_width()-260.0).max(90.0);
+                            let resp=ui.add_sized([w,22.0],egui::Label::new(rel.to_string_lossy()).truncate().sense(egui::Sense::click()));
+                            if resp.clicked(){if !self.expanded.remove(p){self.expanded.insert(p.clone());}}
+                            resp.on_hover_text(friendly(p)).context_menu(|ui|{
+                                if ui.button("打开目录").clicked(){action=Some(Action::Open(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && f.quick,egui::Button::new("补做完整分析")).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
+                                if !can {ui.weak("根目录、含子目录或链接目录不可删除");}
+                            });
+                            ui.add_sized([155.0,22.0],egui::Label::new(egui::RichText::new(format!("{} {}/{} · {:.0}%",if f.quick{"采样"}else{"完整"},f.fake,f.denominator(),f.ratio())).color(egui::Color32::LIGHT_RED)));
+                            ui.weak(format!("{} 首",f.rows.len()));
+                        });
+                    }
+                }
+            });
+            ui.separator();
+            let count:usize=self.results.values().map(|f|f.rows.len()).sum();
+            let bytes:u64=self.results.values().map(|f|f.bytes()).sum();
+            ui.label(format!("可疑目录 {} · 涉及音频 {} · {}",self.results.len(),count,size(bytes)));
+            ui.weak("Fake 为启发式可疑结果，不代表音源真实性已证实。请用 Spek 人工复核。");
+        });
+        match action {
+            Some(Action::Full(p))=>self.start(Some(p)),
+            Some(Action::Open(p))=>{if let Err(e)=Command::new("explorer.exe").arg(friendly(&p)).spawn(){self.status=e.to_string();}},
+            Some(Action::Spek(p))=>self.launch(&p),
+            Some(Action::Delete(p))=>{self.selected.clear();self.selected.insert(p);self.confirm=true;self.permanent=false;self.typed.clear();},
+            None=>{}
+        };
+        if self.confirm {
+            egui::Window::new("确认删除目录").collapsible(false).resizable(true).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label(format!("即将删除 {} 个目录（包含其中所有文件）：",self.selected.len()));
+                egui::ScrollArea::vertical().max_height(180.0).show(ui,|ui|{
+                    for p in &self.selected {ui.label(friendly(p));}
+                });
+                ui.label(egui::RichText::new("检测可能误报，回收站不可用时不会自动永久删除。").color(egui::Color32::LIGHT_RED));
+                ui.checkbox(&mut self.permanent,"永久删除（不可恢复）");
+                if self.permanent {ui.label("输入 DELETE 确认永久删除");ui.text_edit_singleline(&mut self.typed);}
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.confirm=false;}
+                    if ui.add_enabled(!self.busy && (!self.permanent || self.typed=="DELETE"),egui::Button::new(if self.permanent{"永久删除"}else{"移入回收站"})).clicked(){self.delete();}
+                });
+            });
+        }
+        if self.show_errors {
+            egui::Window::new("处理错误").open(&mut self.show_errors).resizable(true).show(ctx,|ui|{
+                egui::ScrollArea::vertical().max_height(320.0).show(ui,|ui|{for error in &self.errors{ui.label(error);}});
+            });
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let cfg=load();
+    let options=eframe::NativeOptions {
+        viewport:egui::ViewportBuilder::default().with_inner_size([cfg.width.clamp(760.0,3000.0),cfg.height.clamp(500.0,2000.0)]).with_min_inner_size([760.0,500.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Fake Lossless Killer",options,Box::new(move|cc|Ok(Box::new(App::new(cc,cfg)))))
+}

@@ -1,0 +1,44 @@
+name: Windows GUI preview
+on:
+  push:
+    branches: ["test/gui"]
+    paths: ["gui/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/gui-preview.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            gui -> target
+      - name: Test upstream engine and CLI
+        run: cargo test --locked
+      - name: Resolve GUI dependencies
+        run: cargo generate-lockfile --manifest-path gui/Cargo.toml
+      - name: Test GUI and safety rules
+        run: cargo test --locked --manifest-path gui/Cargo.toml
+      - name: Build Windows x64 release
+        run: cargo build --locked --release --manifest-path gui/Cargo.toml
+      - name: Package
+        shell: pwsh
+        run: |
+          $sha = $env:GITHUB_SHA.Substring(0,8)
+          $dir = "Fake-Lossless-Killer-$sha"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item gui/target/release/fake-lossless-killer.exe "$dir/FakeLosslessKiller.exe"
+          Copy-Item gui/README.md,LICENSE,gui/Cargo.lock $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          Get-FileHash "$dir.zip" -Algorithm SHA256 | Format-List
+          "ARTIFACT=$dir" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.zip
+          if-no-files-found: error
