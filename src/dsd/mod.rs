@@ -23,6 +23,7 @@ mod welch;
 
 pub use export::{run_export_spectrum, ChannelSel, ExportArgs};
 pub use run::{run_check_dsd, DsdCheckArgs};
+pub(crate) use run::analyze_one;
 
 use std::fmt;
 

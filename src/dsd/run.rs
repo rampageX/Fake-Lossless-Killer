@@ -202,7 +202,7 @@ pub(crate) fn open_reader(path: &Path) -> Result<Box<dyn DsdStream>, DsdError> {
     }
 }
 
-fn analyze_one(
+pub(crate) fn analyze_one(
     path: &Path,
     fft_size: usize,
     th: &DsdThresholds,
