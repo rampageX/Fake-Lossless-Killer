@@ -177,8 +177,15 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
         Some(Err(e)) => return Err(format!("读取验证缓存失败，为保护人工记录已停止: {e}")),
         None => Cache::default(),
     };
-    let tracked=cache.tracked.clone();
+    let mut tracked=cache.tracked.clone();
+    // Reviewed false positives outside the work root still belong to that root.
+    // For a series, discover new child albums as well as validating known members.
+    let external_series:Vec<_>=cache.reviews.values().filter(|r|r.root==root && r.kind==ReviewKind::FalsePositive && !r.members.is_empty() && !r.folder.path.starts_with(&root)).map(|r|r.folder.path.clone()).collect();
+    for r in cache.reviews.values().filter(|r|r.root==root && r.kind==ReviewKind::FalsePositive && !r.folder.path.starts_with(&root)){
+        tracked.insert(r.folder.path.clone(),root.clone());
+    }
     if !single{stack.extend(tracked.iter().filter(|(p,r)|**r==root && !p.starts_with(&root)).map(|(p,_)|p.clone()));}
+    let mut visited=BTreeSet::new();
     let rule = Rule::from(opts);
     let mut hits = Vec::new();
     let mut empty = Vec::new();
@@ -186,14 +193,16 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
     let mut files = 0;
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) { break; }
-        if (!dir.starts_with(&root) && tracked.get(&dir)!=Some(&root)) || fs::canonicalize(&dir).ok().as_ref() != Some(&dir) {
+        if !visited.insert(dir.clone()){continue;}
+        let external_group=external_series.iter().any(|p|dir.starts_with(p));
+        if (!dir.starts_with(&root) && tracked.get(&dir)!=Some(&root) && !external_group) || fs::canonicalize(&dir).ok().as_ref() != Some(&dir) {
             errors.push(format!("跳过已移动/重定向目录: {}", dir.display()));
             continue;
         }
         match list(&dir) {
             Ok((rows, stamps, children)) => {
                 // Descendants remain independent even when this album is cached.
-                if !single && dir.starts_with(&root) { stack.extend(children.into_iter().rev()); }
+                if !single && (dir.starts_with(&root)||external_group) { stack.extend(children.into_iter().rev()); }
                 let sig = signature(&stamps);
                 if cache.group_marked(&dir){
                     empty.push(dir);continue;
@@ -214,11 +223,13 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
                     continue;
                 }
                 if !rows.is_empty() {
+                    if !dir.starts_with(&root){cache.tracked.insert(dir.clone(),root.clone());tracked.insert(dir.clone(),root.clone());}
                     if !bypass && !single && cache.false_positives.get(&dir).is_some_and(|m|Some(m)==sig.as_ref()) {
                         if !cache.reviews.contains_key(&dir) {
                             let folder=Folder{path:dir.clone(),rows,snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts};
                             cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::FalsePositive,root:root.clone(),folder,signature:sig.clone(),engine:ENGINE.into(),members:vec![]});
                         }
+                        cache.tracked.remove(&dir);
                         hits.push((dir, Marker { signature: sig.unwrap(), rule:rule.clone(), matched:false }));
                         continue;
                     }
@@ -734,9 +745,17 @@ mod tests {
         let f=scan();let plan=crate::review::plan_parent(&path,&root,vec![root.join("series")],f.into_iter().map(|f|(f.path.clone(),f)).collect(),ReviewKind::FalsePositive,opts).unwrap();
         assert!(matches!(crate::review::apply_parent(&path,&history,plan),Event::Reviewed{ref errors,..} if errors.is_empty()));
         assert!(scan().is_empty());
+        let dest=tmp.path().join("outside");fs::create_dir(&dest).unwrap();let dest=dest.canonicalize().unwrap();
+        assert!(matches!(crate::moves::move_selected(&path,&history,Some(root.clone()),vec![],vec![root.join("series")],dest.clone(),true),Event::Moved{ref errors,..} if errors.is_empty()));
+        let series=dest.join("series");let a=series.join("a");
+        assert!(scan().is_empty());
         tone(&a.join("new.wav"),10000.0);
-        assert!(scan().iter().any(|f|f.path==a));
-        let c=Cache::load(&path).unwrap();assert_eq!(c.reviews[&root.join("series")].members.len(),1);
+        let new=series.join("c");fs::create_dir(&new).unwrap();tone(&new.join("c.wav"),10000.0);
+        let found=scan();
+        assert!(found.iter().any(|f|f.path==a));
+        assert!(found.iter().any(|f|f.path==new));
+        let c=Cache::load(&path).unwrap();assert_eq!(c.reviews[&series].members.len(),1);
+        assert_eq!(c.tracked.get(&a),Some(&root));assert_eq!(c.tracked.get(&new),Some(&root));
     }
     #[test] fn review_catalog_migrates_older_cache_without_history(){
         let tmp=tempfile::tempdir().unwrap();
