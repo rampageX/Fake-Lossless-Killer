@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod scan;
 mod storage;
+mod persistence;
 
 use eframe::egui;
 use lossless_checker::Finding;
@@ -13,12 +14,13 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process:
 struct Config {
     root: String, spek: String, quick: bool, samples: usize, threshold: u32,
     narrowed: bool, upsampled: bool, auto: bool, jobs: usize,
+    bypass_cache: bool,
     width: f32, height: f32,
 }
 impl Default for Config {
     fn default() -> Self {
         Self { root: String::new(), spek: String::new(), quick: true, samples: 3, threshold: 80,
-            narrowed: false, upsampled: false, auto: true, jobs: 2, width: 1120.0, height: 760.0 }
+            narrowed: false, upsampled: false, auto: true, jobs: 2, bypass_cache: false, width: 1120.0, height: 760.0 }
     }
 }
 fn config_path() -> PathBuf {
@@ -46,8 +48,9 @@ struct App {
     cfg: Config, root: Option<PathBuf>,
     results: BTreeMap<PathBuf, Folder>, selected: BTreeSet<PathBuf>, expanded: BTreeSet<PathBuf>,
     rx: Option<Receiver<Event>>, cancel: Arc<AtomicBool>, busy: bool, deleting: bool,
-    total: usize, done: usize, dirs: usize, status: String, disk: String, errors: Vec<String>, show_errors: bool,
+    total: usize, done: usize, dirs: usize, cached: usize, missing_cached: BTreeMap<PathBuf,persistence::Marker>, scanning: bool, status: String, disk: String, errors: Vec<String>, show_errors: bool,
     confirm: bool, permanent: bool, typed: String,
+    pending_list_delete: Option<PathBuf>, confirm_clear: bool,
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
@@ -62,9 +65,9 @@ impl App {
             ctx.set_fonts(fonts);
         }
         Self { cfg, root: None, results: BTreeMap::new(), selected: BTreeSet::new(), expanded: BTreeSet::new(),
-            rx: None, cancel: Arc::new(AtomicBool::new(false)), busy: false, deleting: false, total: 0, done: 0, dirs: 0,
+            rx: None, cancel: Arc::new(AtomicBool::new(false)), busy: false, deleting: false, total: 0, done: 0, dirs: 0, cached: 0, missing_cached: BTreeMap::new(), scanning: false,
             status: "请选择工作目录".into(), disk: "待识别".into(), errors: vec![], show_errors: false,
-            confirm: false, permanent: false, typed: String::new() }
+            confirm: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false }
     }
     fn options(&self, full: bool) -> Options {
         Options { quick: self.cfg.quick && !full, samples: self.cfg.samples.clamp(1,1000),
@@ -76,18 +79,19 @@ impl App {
         let root = if only.is_some() {
             let Some(root)=self.root.clone() else { return }; root
         } else { PathBuf::from(self.cfg.root.trim()) };
-        if only.is_none() { self.results.clear(); self.expanded.clear(); self.root = None; }
         self.selected.clear();
-        self.total=0; self.done=0; self.dirs=0; self.busy=true; self.deleting=false; self.confirm=false;
+        self.total=0; self.done=0; self.dirs=0; self.cached=0; if only.is_none(){self.missing_cached.clear();} self.busy=true; self.scanning=true; self.deleting=false; self.confirm=false;
         self.errors.clear(); self.status="正在识别磁盘、枚举音频文件…".into();
         self.cancel=Arc::new(AtomicBool::new(false));
         let cancel=self.cancel.clone();
         let opts=self.options(only.is_some());
         let auto=self.cfg.auto;
+        let bypass=self.cfg.bypass_cache;
+        let cache_path=persistence::beside_exe("FLK.cache.json");
         let (tx,rx)=mpsc::channel();
         self.rx=Some(rx);
         std::thread::spawn(move || {
-            let result=std::panic::catch_unwind(|| scan::run(root,only,opts,auto,&cancel,&tx));
+            let result=std::panic::catch_unwind(|| scan::run(root,only,opts,auto,&cancel,&tx,Some(&cache_path),bypass));
             let errors=match result { Ok(Ok(e))=>e, Ok(Err(e))=>vec![e], Err(_)=>vec!["扫描线程异常终止".into()] };
             let _=tx.send(Event::Done { cancelled:cancel.load(Ordering::Relaxed),errors });
         });
@@ -97,33 +101,108 @@ impl App {
             let event=match self.rx.as_ref().map(|r|r.try_recv()) {
                 Some(Ok(e))=>e,
                 Some(Err(mpsc::TryRecvError::Disconnected))=>{
-                    if self.busy { self.busy=false; self.deleting=false; self.status="后台任务意外中断".into(); }
+                    if self.busy { self.busy=false; self.scanning=false; self.deleting=false; self.status="后台任务意外中断".into(); }
                     self.rx=None; break;
                 }
                 _=>break,
             };
             match event {
                 Event::Storage(disk,jobs)=>self.disk=format!("{disk} · {jobs} 线程"),
-                Event::Plan {root,dirs,files}=>{self.root=Some(root);self.dirs=dirs;self.total=files;self.status="分析中…".into();}
+                Event::Plan {root,dirs,files,cached}=>{
+                    if self.root.as_ref() != Some(&root) {
+                        self.results.clear(); self.expanded.clear(); self.selected.clear();
+                    }
+                    self.root=Some(root);self.dirs=dirs;self.total=files;self.cached=cached;self.status="分析中…".into();
+                }
+                Event::Cached {path,marker}=>{
+                    if marker.matched {
+                        let matching = self.results.get(&path).is_some_and(|f|
+                            persistence::Rule::from(f.options) == marker.rule
+                            && f.snapshot.as_ref().and_then(|s|scan::signature(s)).as_ref() == Some(&marker.signature));
+                        if !matching {
+                            self.missing_cached.insert(path.clone(),marker);
+                            if let Some(f)=self.results.get_mut(&path) { f.snapshot=None; }
+                        }
+                    } else { self.remove_result(&path); }
+                }
+                Event::Cleared(path)=>self.remove_result(&path),
                 Event::Progress=>self.done+=1,
                 Event::Folder(f)=>{
+                    self.missing_cached.remove(&f.path);
                     if f.matches {self.results.insert(f.path.clone(),f);}
-                    else {self.results.remove(&f.path);self.selected.remove(&f.path);self.expanded.remove(&f.path);}
+                    else {self.remove_result(&f.path);}
                 }
                 Event::Done {cancelled,errors}=>{
-                    self.busy=false; self.errors=errors;
+                    self.busy=false; self.scanning=false; self.errors=errors;
                     self.status=if cancelled {"已停止（保留已完成目录）".into()} else if self.errors.is_empty() {"分析完成".into()} else {"分析结束，存在错误".into()};
                     self.rx=None; break;
                 }
                 Event::Deleted {removed,errors}=>{
                     let count=removed.len();
-                    for p in removed {self.results.remove(&p);self.expanded.remove(&p);}
+                    for p in removed {self.remove_result(&p);}
                     self.selected.clear(); self.errors=errors;
                     self.status=format!("已删除 {count} 个目录，失败 {}",self.errors.len());
                     self.busy=false; self.deleting=false; self.rx=None; break;
                 }
+                Event::ListLoaded {result,merge}=>{
+                    if let Err(e)=result.and_then(|list| self.apply_list(list,merge)) {self.status=format!("载入列表失败: {e}");}
+                    self.busy=false;self.rx=None;break;
+                }
+                Event::ListOperation(result)=>{
+                    self.status=result.unwrap_or_else(|e|format!("列表操作失败: {e}"));
+                    self.busy=false;self.rx=None;break;
+                }
             }
         }
+    }
+    fn remove_result(&mut self, path: &Path) {
+        self.results.remove(path); self.selected.remove(path); self.expanded.remove(path); self.missing_cached.remove(path);
+    }
+    fn apply_list(&mut self, list: persistence::ResultList, merge: bool) -> Result<(),String> {
+        if merge && self.root.as_ref().is_some_and(|root| root != &list.root) {
+            return Err("只能合并同一工作目录的列表".into());
+        }
+        let count=list.folders.len();
+        if !merge {
+            self.results.clear();self.expanded.clear();
+            if self.root.as_ref()!=Some(&list.root) {self.missing_cached.clear();}
+        }
+        self.selected.clear();
+        self.cfg.root=friendly(&list.root);
+        self.root=Some(list.root);
+        persistence::merge_results(&mut self.results,list.folders);
+        // Reviewable historical entries without current snapshots remain explicitly unverified.
+        self.missing_cached.retain(|p,marker| !self.results.get(p).is_some_and(|f|
+            persistence::Rule::from(f.options)==marker.rule
+            && f.snapshot.as_ref().and_then(|s|scan::signature(s)).as_ref()==Some(&marker.signature)));
+        for p in self.missing_cached.keys() {
+            if let Some(f)=self.results.get_mut(p){f.snapshot=None;}
+        }
+        self.status=format!("{}列表: {} 个目录，当前 {} 个",if merge{"合并"}else{"载入"},count,self.results.len());
+        Ok(())
+    }
+    fn list_job(&mut self, job: impl FnOnce()->Event + Send + 'static) {
+        self.busy=true;self.scanning=false;self.deleting=false;
+        self.status="正在处理结果列表…".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        std::thread::spawn(move||{let _=tx.send(job());});
+    }
+    fn save_list(&mut self) {
+        let Some(root)=self.root.clone() else {return;};
+        let Some(path)=rfd::FileDialog::new().set_file_name("FLK-results.flk.json").add_filter("FLK 结果列表",&["json"]).save_file() else {return;};
+        if !persistence::is_result_path(&path) {
+            self.status="请使用 .flk.json 后缀保存结果列表".into();return;
+        }
+        let list=persistence::ResultList::new(root,self.results.values().cloned().collect());
+        self.list_job(move||Event::ListOperation(list.save(&path).map(|_|format!("已保存列表: {}",friendly(&path)))));
+    }
+    fn load_list(&mut self, merge: bool) {
+        if let Some(path)=rfd::FileDialog::new().add_filter("FLK 结果列表",&["json"]).pick_file() {
+            self.list_job(move||Event::ListLoaded { result:persistence::ResultList::load(&path), merge });
+        }
+    }
+    fn choose_delete_list(&mut self) {
+        self.pending_list_delete=rfd::FileDialog::new().add_filter("FLK 结果列表",&["json"]).pick_file();
     }
     fn delete(&mut self) {
         let Some(root)=self.root.clone() else {return};
@@ -138,6 +217,17 @@ impl App {
                 match scan::delete_folder(&root,&f,permanent) {
                     Ok(())=>removed.push(f.path),
                     Err(e)=>errors.push(format!("{}: {e}",friendly(&f.path))),
+                }
+            }
+            if !removed.is_empty() {
+                let cache_path=persistence::beside_exe("FLK.cache.json");
+                match persistence::Cache::load(&cache_path) {
+                    Ok(mut c)=>{
+                        let mut changed=false;
+                        for p in &removed {changed |= c.entries.remove(p).is_some();}
+                        if changed {if let Err(e)=c.save(&cache_path){errors.push(format!("更新验证缓存失败: {e}"));}}
+                    }
+                    Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
                 }
             }
             let _=tx.send(Event::Deleted {removed,errors});
@@ -180,7 +270,7 @@ impl eframe::App for App {
                 });
             });
             ui.add_space(4.0);
-            ui.add_enabled_ui(!self.busy && !self.confirm,|ui| {
+            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
                 ui.horizontal(|ui|{
                     ui.label("工作目录");
                     let width=(ui.available_width()-80.0).max(100.0);
@@ -203,28 +293,36 @@ impl eframe::App for App {
                     ui.checkbox(&mut self.cfg.auto,"自动线程");
                     ui.add_enabled(!self.cfg.auto,egui::DragValue::new(&mut self.cfg.jobs).range(1..=32).suffix(" 线程"));
                     ui.weak(&self.disk);
+                    ui.separator();
+                    ui.checkbox(&mut self.cfg.bypass_cache,"跳过验证缓存");
                 });
             });
             ui.horizontal(|ui|{
-                if ui.add_enabled(!self.busy && !self.confirm && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
-                if ui.add_enabled(self.busy && !self.deleting && !self.cancel.load(Ordering::Relaxed),egui::Button::new("停止")).clicked(){
+                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none() && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
+                if ui.add_enabled(self.scanning && !self.cancel.load(Ordering::Relaxed),egui::Button::new("停止")).clicked(){
                     self.cancel.store(true,Ordering::Relaxed);self.status="正在停止，等待当前文件完成…".into();
                 }
                 ui.label(&self.status);
                 if !self.errors.is_empty() && ui.button(format!("错误 ({})",self.errors.len())).clicked(){self.show_errors=true;}
             });
-            let ratio=if self.total==0{0.0}else{self.done as f32/self.total as f32};
-            ui.add(egui::ProgressBar::new(ratio.clamp(0.0,1.0)).text(format!("{} / {} 文件 · {} 目录",self.done,self.total,self.dirs)));
+            let ratio=if self.total==0{if self.cached>0 {1.0}else{0.0}}else{self.done as f32/self.total as f32};
+            ui.add(egui::ProgressBar::new(ratio.clamp(0.0,1.0)).text(format!("{} / {} 文件 · {} 待分析目录 · 缓存跳过 {}",self.done,self.total,self.dirs,self.cached)));
             ui.add_space(4.0);
         });
-        if self.deleting && ctx.input(|i| i.viewport().close_requested()) {
+        if self.busy && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.status="正在删除目录，请等待操作完成…".into();
+            if self.scanning {
+                self.cancel.store(true,Ordering::Relaxed);
+                self.status="正在停止并保存已完成目录缓存，请稍后关闭…".into();
+            } else { self.status="后台任务未完成，请稍后关闭…".into(); }
         }
         egui::TopBottomPanel::bottom("summary").show(ctx,|ui|{
             let count:usize=self.results.values().map(|f|f.rows.len()).sum();
             let bytes:u64=self.results.values().map(|f|f.bytes()).sum();
             ui.label(format!("可疑目录 {} · 涉及音频 {} · {}",self.results.len(),count,size(bytes)));
+            if !self.missing_cached.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(230,183,106),format!("{} 个缓存可疑目录未载入对应结果；请载入历史列表或跳过缓存重扫。",self.missing_cached.len()));
+            }
             ui.weak("Fake 为启发式可疑结果，不代表音源真实性已证实。请用 Spek 人工复核。");
         });
         let mut action=None;
@@ -234,13 +332,22 @@ impl eframe::App for App {
                 let root=self.root.as_ref();
                 let all:Vec<_>=self.results.values().filter(|f|root.is_some_and(|r|scan::deletable(r,f))).map(|f|f.path.clone()).collect();
                 let mut checked=!all.is_empty() && all.iter().all(|p|self.selected.contains(p));
-                if ui.add_enabled(!self.busy && !self.confirm && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选可删除项")).changed(){
+                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none() && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选可删除项")).changed(){
                     if checked{self.selected.extend(all);}else{self.selected.clear();}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.add_enabled(!self.busy && !self.confirm && !self.selected.is_empty(),egui::Button::new(format!("删除所选 ({})",self.selected.len())).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
+                    if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none() && !self.selected.is_empty(),egui::Button::new(format!("删除所选 ({})",self.selected.len())).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
                         self.confirm=true;self.permanent=false;self.typed.clear();
                     }
+                });
+            });
+            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(self.root.is_some(),egui::Button::new("保存列表")).clicked(){self.save_list();}
+                    if ui.button("载入列表").clicked(){self.load_list(false);}
+                    if ui.button("合并列表").clicked(){self.load_list(true);}
+                    if ui.button("删除列表文件").clicked(){self.choose_delete_list();}
+                    if ui.add_enabled(!self.results.is_empty(),egui::Button::new("清空列表")).clicked(){self.confirm_clear=true;}
                 });
             });
             ui.separator();
@@ -262,7 +369,7 @@ impl eframe::App for App {
                             }).unwrap_or_else(||"未检测".into());
                             let color=if r.inspection.as_ref().is_some_and(|v|f.options.fake(v.finding)){egui::Color32::LIGHT_RED}else{egui::Color32::GRAY};
                             let w=(ui.available_width()-245.0).max(100.0);
-                            let label=ui.add_sized([w,22.0],egui::Label::new(r.path.file_name().unwrap_or_default().to_string_lossy()).truncate().sense(egui::Sense::click()));
+                            let label=ui.add_sized([w,22.0],egui::Label::new(egui::RichText::new(r.path.file_name().unwrap_or_default().to_string_lossy()).color(egui::Color32::from_rgb(190,190,194))).truncate().sense(egui::Sense::click()));
                             if label.double_clicked(){action=Some(Action::Spek(r.path.clone()));}
                             label.on_hover_text(friendly(&r.path));
                             ui.add_sized([145.0,22.0],egui::Label::new(egui::RichText::new(&detail).color(color)).truncate()).on_hover_text(detail);
@@ -272,7 +379,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui|{
                             let can=self.root.as_ref().is_some_and(|r|scan::deletable(r,f));
                             let mut checked=self.selected.contains(p);
-                            if ui.add_enabled(can && !self.busy && !self.confirm,egui::Checkbox::without_text(&mut checked)).changed(){
+                            if ui.add_enabled(can && !self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Checkbox::without_text(&mut checked)).changed(){
                                 if checked{self.selected.insert(p.clone());}else{self.selected.remove(p);}
                             }
                             if ui.small_button(if self.expanded.contains(p){"▾"}else{"▸"}).clicked(){
@@ -280,13 +387,13 @@ impl eframe::App for App {
                             }
                             let rel=self.root.as_ref().and_then(|r|p.strip_prefix(r).ok()).filter(|v|!v.as_os_str().is_empty()).unwrap_or(p);
                             let w=(ui.available_width()-260.0).max(90.0);
-                            let resp=ui.add_sized([w,22.0],egui::Label::new(rel.to_string_lossy()).truncate().sense(egui::Sense::click()));
+                            let resp=ui.add_sized([w,22.0],egui::Label::new(egui::RichText::new(rel.to_string_lossy()).color(egui::Color32::from_rgb(230,183,106))).truncate().sense(egui::Sense::click()));
                             if resp.clicked(){if !self.expanded.remove(p){self.expanded.insert(p.clone());}}
                             resp.on_hover_text(friendly(p)).context_menu(|ui|{
                                 if ui.button("打开目录").clicked(){action=Some(Action::Open(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && !self.confirm && f.quick,egui::Button::new("补做完整分析")).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && !self.confirm && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
-                                if !can {ui.weak("根目录、含子目录或链接目录不可删除");}
+                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Button::new(if f.quick{"补做完整分析"}else{"重新完整分析"})).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_clear && self.pending_list_delete.is_none() && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
+                                if !can {ui.weak("根目录、含子目录或链接目录、未核对的历史结果不可删除");}
                             });
                             ui.add_sized([155.0,22.0],egui::Label::new(egui::RichText::new(format!("{} {}/{} · {:.0}%",if f.quick{"采样"}else{"完整"},f.fake,f.denominator(),f.ratio())).color(egui::Color32::LIGHT_RED)));
                             ui.weak(format!("{} 首",f.rows.len()));
@@ -315,6 +422,30 @@ impl eframe::App for App {
                 ui.horizontal(|ui|{
                     if ui.button("取消").clicked(){self.confirm=false;}
                     if ui.add_enabled(!self.busy && (!self.permanent || self.typed=="DELETE"),egui::Button::new(if self.permanent{"永久删除"}else{"移入回收站"})).clicked(){self.delete();}
+                });
+            });
+        }
+        if self.confirm_clear {
+            egui::Window::new("清空结果列表").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label("仅清空当前列表，不删除音乐、已保存列表或验证缓存。");
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.confirm_clear=false;}
+                    if ui.button("清空").clicked(){
+                        self.results.clear();self.selected.clear();self.expanded.clear();self.confirm_clear=false;
+                    }
+                });
+            });
+        }
+        if let Some(path)=self.pending_list_delete.clone() {
+            egui::Window::new("删除已保存列表").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label(friendly(&path));
+                ui.label("只将结果列表文件移入回收站，不删除音乐。");
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.pending_list_delete=None;}
+                    if ui.button("删除列表文件").clicked(){
+                        self.pending_list_delete=None;
+                        self.list_job(move||Event::ListOperation(persistence::delete_list(&path).map(|_|"已将结果列表文件移入回收站".into())));
+                    }
                 });
             });
         }

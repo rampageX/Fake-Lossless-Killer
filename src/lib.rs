@@ -15,9 +15,9 @@ mod traversal;
 use traversal::collect_audio_files;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Finding { Clean, Narrowed, Suspect, Upsampled, DsdPass, DsdSuspicious, KnownLossy, Unknown, Error }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Inspection {
     pub finding: Finding,
     pub sample_rate: Option<u64>,

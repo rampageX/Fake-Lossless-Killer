@@ -1,8 +1,10 @@
 use lossless_checker::{Finding, Inspection};
+use crate::persistence::{Cache, Marker, ResultList, Rule};
+use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Mutex}, time::SystemTime};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Options {
     pub quick: bool,
     pub samples: usize,
@@ -18,7 +20,7 @@ impl Options {
             || self.upsampled && f == Finding::Upsampled
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     name: std::ffi::OsString,
     len: u64,
@@ -26,13 +28,13 @@ pub struct Stamp {
     dir: bool,
     link: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Row {
     pub path: PathBuf,
     pub bytes: u64,
     pub inspection: Option<Inspection>,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Folder {
     pub path: PathBuf,
     pub rows: Vec<Row>,
@@ -50,7 +52,11 @@ impl Folder {
 }
 pub enum Event {
     Storage(String, usize),
-    Plan { root: PathBuf, dirs: usize, files: usize },
+    Plan { root: PathBuf, dirs: usize, files: usize, cached: usize },
+    Cached { path: PathBuf, marker: Marker },
+    Cleared(PathBuf),
+    ListLoaded { result: Result<ResultList, String>, merge: bool },
+    ListOperation(Result<String, String>),
     Progress,
     Folder(Folder),
     Done { cancelled: bool, errors: Vec<String> },
@@ -103,7 +109,28 @@ pub fn qualifies(quick: bool, fake: usize, checked: usize, total: usize, thresho
         checked == total && (fake as u128 * 100) >= (total as u128 * threshold.clamp(1,100) as u128)
     }
 }
-pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, cancel: &AtomicBool, tx: &Sender<Event>) -> Result<Vec<String>, String> {
+// Stable directory-level hash over sorted immediate audio-entry metadata only.
+pub fn signature(stamps: &[Stamp]) -> Option<String> {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut add = |bytes: &[u8]| {
+        for b in bytes { hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3); }
+    };
+    for stamp in stamps.iter().filter(|s| !s.dir && !s.link && audio(Path::new(&s.name))) {
+        let name = stamp.name.as_encoded_bytes();
+        add(&(name.len() as u64).to_le_bytes());
+        add(name);
+        add(&stamp.len.to_le_bytes());
+        let time = stamp.modified?;
+        let (negative, diff) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => (0u8, d), Err(e) => (1u8, e.duration()),
+        };
+        add(&[negative]);
+        add(&diff.as_secs().to_le_bytes());
+        add(&diff.subsec_nanos().to_le_bytes());
+    }
+    Some(format!("{hash:016x}"))
+}
+pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, cancel: &AtomicBool, tx: &Sender<Event>, cache_path: Option<&Path>, bypass: bool) -> Result<Vec<String>, String> {
     let root = fs::canonicalize(root).map_err(|e| format!("工作目录: {e}"))?;
     if !root.is_dir() { return Err("工作目录不是文件夹".into()); }
     let (disk, suggested) = crate::storage::detect(&root);
@@ -114,6 +141,14 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
     let single = only.is_some();
     let mut plans = Vec::new();
     let mut errors = Vec::new();
+    let mut cache = match cache_path.map(Cache::load) {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => { errors.push(format!("读取验证缓存失败，将重新扫描: {e}")); Cache::default() }
+        None => Cache::default(),
+    };
+    let rule = Rule::from(opts);
+    let mut hits = Vec::new();
+    let mut empty = Vec::new();
     let mut files = 0;
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) { break; }
@@ -123,23 +158,40 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
         }
         match list(&dir) {
             Ok((rows, stamps, children)) => {
+                // Descendants remain independent even when this album is cached.
                 if !single { stack.extend(children.into_iter().rev()); }
                 if !rows.is_empty() {
+                    let sig = signature(&stamps);
+                    if !bypass && !single {
+                        if let Some(marker) = cache.entries.get(&dir).filter(|m| Some(&m.signature) == sig.as_ref() && m.rule == rule) {
+                            hits.push((dir, marker.clone()));
+                            continue;
+                        }
+                    }
+                    // A failed, changed or cancelled recheck must not leave a valid old marker.
+                    cache.entries.remove(&dir);
                     let indices = if opts.quick { sample_indices(rows.len(), opts.samples) } else { (0..rows.len()).collect() };
                     files += indices.len();
-                    plans.push((dir, rows, stamps, indices));
-                } else if single {
-                    let _ = tx.send(Event::Folder(Folder { path: dir, rows, snapshot: Some(stamps), quick: opts.quick, fake: 0, checked: 0, matches: false, options: opts }));
+                    plans.push((dir, rows, stamps, indices, sig));
+                } else {
+                    cache.entries.remove(&dir);
+                    empty.push(dir);
                 }
             }
-            Err(e) => errors.push(format!("{}: {e}", dir.display())),
+            Err(e) => {
+                cache.entries.remove(&dir);
+                errors.push(format!("{}: {e}", dir.display()));
+            }
         }
     }
-    let _ = tx.send(Event::Plan { root, dirs: plans.len(), files });
+    let _ = tx.send(Event::Plan { root, dirs: plans.len(), files, cached: hits.len() });
+    for (path, marker) in hits { let _ = tx.send(Event::Cached { path, marker }); }
+    for path in empty { let _ = tx.send(Event::Cleared(path)); }
+    let cache = Mutex::new(cache);
     let decode_errors = Mutex::new(Vec::<String>::new());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build().map_err(|e| e.to_string())?;
     pool.install(|| {
-        plans.into_par_iter().for_each(|(path, mut rows, stamps, indices)| {
+        plans.into_par_iter().for_each(|(path, mut rows, stamps, indices, sig)| {
             if cancel.load(Ordering::Relaxed) { return; }
             let chosen: BTreeSet<usize> = indices.into_iter().collect();
             rows.par_iter_mut().enumerate().for_each(|(i, row)| {
@@ -158,12 +210,35 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
             if checked != chosen.len() { return; }
             let fake = rows.iter().filter(|r| r.inspection.as_ref().is_some_and(|v| opts.fake(v.finding))).count();
             let matches = qualifies(opts.quick, fake, checked, rows.len(), opts.threshold);
+            let failed = rows.iter().any(|r| r.inspection.as_ref().is_some_and(|i| i.finding == Finding::Error));
+            let unchanged = fs::canonicalize(&path).ok().as_ref() == Some(&path)
+                && list(&path).is_ok_and(|(_, now, _)| now == stamps);
+            if !unchanged {
+                if let Ok(mut log) = decode_errors.lock() {
+                    log.push(format!("扫描期间目录发生变化，未缓存: {}", path.display()));
+                }
+            }
+            if !failed && unchanged && !cancel.load(Ordering::Relaxed) {
+                if let Some(signature) = sig {
+                    if let Ok(mut c) = cache.lock() {
+                        c.entries.insert(path.clone(), Marker { signature, rule: rule.clone(), matched: matches });
+                    }
+                }
+            }
             if matches || single {
-                let _ = tx.send(Event::Folder(Folder { path, rows, snapshot: Some(stamps), quick: opts.quick, fake, checked, matches, options: opts }));
+                let snapshot = unchanged.then_some(stamps);
+                let _ = tx.send(Event::Folder(Folder { path, rows, snapshot, quick: opts.quick, fake, checked, matches, options: opts }));
+            } else if !failed && unchanged {
+                let _ = tx.send(Event::Cleared(path));
             }
         });
     });
     errors.extend(decode_errors.into_inner().unwrap_or_default());
+    if let Some(path) = cache_path {
+        if let Err(e) = cache.into_inner().unwrap_or_default().save(path) {
+            errors.push(format!("保存验证缓存失败: {e}"));
+        }
+    }
     Ok(errors)
 }
 pub fn deletable(root: &Path, f: &Folder) -> bool {
@@ -242,7 +317,7 @@ mod tests {
         let mut opts=Options{quick:true,samples:3,threshold:80,narrowed:false,upsampled:false,jobs:2};
         let cancel=AtomicBool::new(false);
         let (tx,rx)=std::sync::mpsc::channel();
-        assert!(run(root.clone(),None,opts,false,&cancel,&tx).unwrap().is_empty());
+        assert!(run(root.clone(),None,opts,false,&cancel,&tx,None,false).unwrap().is_empty());
         let quick:Vec<_>=rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect();
         assert_eq!(quick.len(),3);
         let f=quick.iter().find(|f|f.path==album).unwrap();
@@ -250,15 +325,96 @@ mod tests {
         assert!(!deletable(&root,f));
         opts.quick=false;
         let (tx,rx)=std::sync::mpsc::channel();
-        assert!(run(root.clone(),None,opts,false,&cancel,&tx).unwrap().is_empty());
+        assert!(run(root.clone(),None,opts,false,&cancel,&tx,None,false).unwrap().is_empty());
         let full:Vec<_>=rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect();
         assert_eq!(full.len(),2);
         assert!(full.iter().any(|f|f.path==child));
         assert!(!full.iter().any(|f|f.path==album));
         cancel.store(true,Ordering::Relaxed);
         let (tx,rx)=std::sync::mpsc::channel();
-        run(root,None,opts,false,&cancel,&tx).unwrap();
+        run(root,None,opts,false,&cancel,&tx,None,false).unwrap();
         assert!(!rx.try_iter().any(|e|matches!(e,Event::Folder(_))));
+    }
+    #[test] fn directory_cache_hits_changes_modes_and_failures() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");
+        fs::create_dir(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        let album=root.join("album");
+        let child=album.join("child");
+        fs::create_dir_all(&child).unwrap();
+        tone(&album.join("a.wav"),10000.0);
+        tone(&child.join("b.wav"),20500.0);
+        let cache_path=tmp.path().join("FLK.cache.json");
+        let mut opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let cancel=AtomicBool::new(false);
+        let scan = |opts, bypass| {
+            let (tx,rx)=std::sync::mpsc::channel();
+            let errors=run(root.clone(),None,opts,false,&cancel,&tx,Some(&cache_path),bypass).unwrap();
+            (rx.try_iter().collect::<Vec<_>>(),errors)
+        };
+        let counts=|events: &[Event]| {
+            events.iter().find_map(|e| if let Event::Plan{dirs,files,cached,..}=e {Some((*dirs,*files,*cached))}else{None}).unwrap()
+        };
+        let (events,errors)=scan(opts,false);
+        assert!(errors.is_empty());
+        assert_eq!(counts(&events),(2,2,0));
+        let cache=Cache::load(&cache_path).unwrap();
+        assert_eq!(cache.entries.len(),2);
+        assert!(cache.entries[&album].matched);
+        assert!(!cache.entries[&child].matched);
+        let (events,errors)=scan(opts,false);
+        assert!(errors.is_empty());
+        assert_eq!(counts(&events),(0,0,2));
+        assert!(!events.iter().any(|e|matches!(e,Event::Progress)));
+        // Changed descendant does not invalidate its parent's independent scan.
+        tone(&child.join("c.wav"),10000.0);
+        assert_eq!(counts(&scan(opts,false).0),(1,1,1));
+        // Change file contents in place, preserving file length and directory entries.
+        tone(&album.join("a.wav"),20500.0);
+        fs::OpenOptions::new().write(true).open(album.join("a.wav")).unwrap()
+            .set_modified(SystemTime::now()+std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(counts(&scan(opts,false).0),(1,1,1));
+        assert!(!Cache::load(&cache_path).unwrap().entries[&album].matched);
+        // A mode change or explicit bypass scans whole independent directories again.
+        opts.quick=false;
+        assert_eq!(counts(&scan(opts,false).0),(2,3,0));
+        assert_eq!(counts(&scan(opts,true).0),(2,3,0));
+        // A failed directory must be retried next time, other albums still hit.
+        fs::write(child.join("bad.flac"),b"not audio").unwrap();
+        let (events,errors)=scan(opts,false);
+        assert_eq!(counts(&events),(1,3,1));
+        assert!(!errors.is_empty());
+        assert!(!Cache::load(&cache_path).unwrap().entries.contains_key(&child));
+        assert_eq!(counts(&scan(opts,false).0),(1,3,1));
+    }
+    #[test] fn saved_results_roundtrip_and_live_delete_guard() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");
+        let dir=root.join("album");
+        fs::create_dir_all(&dir).unwrap();
+        let root=root.canonicalize().unwrap();
+        let dir=root.join("album");
+        tone(&dir.join("a.wav"),10000.0);
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let (tx,rx)=std::sync::mpsc::channel();
+        run(root.clone(),None,opts,false,&AtomicBool::new(false),&tx,None,false).unwrap();
+        let f=rx.try_iter().find_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).unwrap();
+        let path=tmp.path().join("saved.flk.json");
+        ResultList::new(root.clone(),vec![f]).save(&path).unwrap();
+        let list=ResultList::load(&path).unwrap();
+        let f=&list.folders[0];
+        assert_eq!(f.path,dir);
+        assert!(deletable(&root,f));
+        fs::write(dir.join("new.txt"),b"new").unwrap();
+        assert!(delete_folder(&root,f,true).is_err());
+        assert!(dir.join("a.wav").exists());
+        let mut json:serde_json::Value=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json["engine"]=serde_json::Value::String("old".into());
+        fs::write(&path,serde_json::to_vec(&json).unwrap()).unwrap();
+        let f=ResultList::load(&path).unwrap().folders.remove(0);
+        assert!(!deletable(&root,&f));
+        assert!(f.rows[0].inspection.is_some());
     }
     #[test] fn deletion_guards() {
         let tmp = tempfile::tempdir().unwrap();

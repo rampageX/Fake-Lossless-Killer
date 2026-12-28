@@ -47,7 +47,7 @@ fn windows(root: &Path, cores: usize) -> (String, usize) {
     };
     let mut seek = [0u8; 64];
     if !query(7, &mut seek) { return fallback(); }
-    if seek[8] != 0 { return ("HDD".to_owned(), cores.min(2)); }
+    if seek[8] != 0 { return ("HDD".to_owned(), 1); }
     let mut descriptor = [0u8; 1024];
     let nvme = query(0, &mut descriptor) && u32::from_le_bytes(descriptor[28..32].try_into().unwrap()) == 17;
     if nvme { ("NVMe SSD".to_owned(), cores.min(16)) } else { ("SSD".to_owned(), cores.min(8)) }
