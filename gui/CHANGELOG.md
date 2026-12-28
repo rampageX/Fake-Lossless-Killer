@@ -1,4 +1,16 @@
-# Fake Lossless Killer GUI 1.0.0
+# Fake Lossless Killer GUI 1.1.0
+
+- Added separate Marked (已标记目录) and False Positive (误报目录) pages alongside current results and history.
+- Mark renames a folder with a skull prefix; False Positive records manual confirmation without changing files. Successfully handled directories leave the pending list.
+- Added batch and individual Reset, restoring unchanged verified results without decoding; changed or legacy results without sufficient evidence require re-analysis.
+- Synchronizes renamed paths in active results, cache, review records and managed history. Migrates existing skull and false-positive records.
+- Added single-directory context-menu actions for Mark, False Positive, Delete and Reset; all retain the appropriate confirmations and safety checks.
+- Removed duplicate main-panel title; clickable directory names use a pointing-hand cursor.
+- Expanded the GUI usage guide and bilingual repository README descriptions.
+
+The detection engine is unchanged.
+
+## Fake Lossless Killer GUI 1.0.0
 
 First stable Windows x64 release.
 

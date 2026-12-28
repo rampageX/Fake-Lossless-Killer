@@ -1,33 +1,99 @@
-# Fake Lossless Killer (Windows GUI)
+# Fake Lossless Killer — Windows GUI
 
 ![FLK logo](assets/flk.png)
 
-[Download](https://github.com/rampageX/Fake-Lossless-Killer/releases) · [Changelog](CHANGELOG.md)
+[Windows x64 download](https://github.com/rampageX/Fake-Lossless-Killer/releases) · [Changelog](CHANGELOG.md) · [中文项目说明](../README.zh-CN.md)
 
-Native Rust GUI, using the original lossless-checker PCM and DSD detector (no CLI subprocesses).
-Extract the ZIP, run FakeLosslessKiller.exe, select a music folder and choose Quick or Full analysis.
+A portable, native Rust GUI for screening potentially fake lossless and Hi-Res audio collections using the original lossless-checker PCM/DSD detector. No CLI subprocess or external model is needed. Extract the ZIP and run `FakeLosslessKiller.exe`. Configuration, scan cache and managed history are kept beside the executable.
 
-- Quick: sample N evenly spaced files per direct directory; all sampled files must trigger a selected Fake finding.
-- Full: analyze all supported files per directory; Fake / all candidate files must meet the configured threshold. Errors and inconclusive files never become Fake.
-- Strong PCM cutoff alerts and DSD suspicious are included by default. Narrowed and upsampled are optional. No finding proves source provenance.
-- Directory verification cache: `FLK.cache.json` beside the executable. One entry per scanned direct directory stores a metadata signature (audio filename, length, write time), analysis rule, and whether it matched. Audio content is not hashed; unchanged directories are skipped, descendants remain independent. Changing analysis mode/settings or detector source invalidates the relevant marker, as do changed filenames, sizes or timestamps. Byte changes with identical metadata cannot be detected by this cache; enable bypass to force a rescan. Failed/incomplete scans are not cached. Completed directories are marked even if Stop arrives during the last file. The first completed directory is checkpointed immediately, then at most every five seconds as further directories finish; a normal stop or completion always saves the cache. Single-directory full rechecks always bypass.
-- History page: the current result page saves an independent snapshot automatically into `FLK.history` beside the executable with a local date/time name. The peer History page shows saved time, editable name/note, Fake directory count, and Load, Merge (same root), Edit and Delete (Recycle Bin only). Loading returns to current results; Clear affects only current results. No manual file-selection dialogs are needed. Previously saved `.flk.json` lists can be copied into `FLK.history` and appear on Refresh; old detector-version results remain reviewable but require a fresh check before deletion.
-- Scan entirely in background; stopping waits for currently running file analyses. Reparse points / junctions are not followed.
-- Expand a result folder to view all candidate tracks, including unsampled tracks. Double click or use Spek to open (configure Spek.exe separately). Right-click the folder to open, recheck fully, or delete.
-- Select all selects every result, including loaded history. Mark adds a `☠ ` prefix to the actual folder name, displayed in red in FLK; Windows Explorer controls its own text colors. Already marked folders are skipped. Marking never overwrites an existing destination, renames the work root, or follows links. Successful renames update current results, cache keys and managed history paths.
-- Review management: Marked and False Positive have separate persistent pages with selection, track expansion, Spek and batch Reset. Successful review removes the album from pending results. Reset removes the skull prefix (never overwrites a conflicting directory) or clears false-positive confirmation. Unchanged, verified results return to pending without decoding; changed or legacy records without evidence require scanning. Restored results for other working roots are retained for subsequent scans or report loads. Marked directories are excluded even when bypassing automatic scan cache.
-- False Positive confirms the selected current or loaded directories manually without changing files. The confirmation suppresses matching unchanged audio metadata across analysis modes and detector updates, including when loading historical results. A changed directory or bypass/full recheck invalidates the confirmation. Original saved history stays intact.
-- Delete acts only on selected deletion-eligible results and moves to Recycle Bin by default. Permanent removal is explicit and requires typing DELETE. Root folders, folders containing subdirectories or links, and folders with changed immediate entries are blocked. Permanent deletion only removes verified direct files, never recursively removes a directory. No automatic fallback from trash.
-- Configuration is written beside the executable on normal exit. The app uses an installed Windows CJK font if available.
-- Local storage detection uses Windows volume + storage property queries. HDD defaults to one worker; SATA SSD up to eight and NVMe up to sixteen, unknown/network devices up to two; manual override is available.
+**FLK produces heuristic alerts, not proof of an audio source's authenticity.** Review suspicious tracks in [Spek](https://github.com/rampageX/spek/releases) before marking or deleting them.
 
-Build and test on Windows:
+## Scan
+
+1. Choose a work directory (工作目录). All ordinary descendant directories are examined independently; links and junctions are not followed.
+2. Choose Quick (快速分析) or Full (完整分析).
+   - **Quick:** sample N evenly spaced tracks in each directory; all sampled tracks must trigger a selected Fake finding for that directory to enter the results. Set N to 1 for a single-track sample.
+   - **Full:** analyze every supported track; the proportion of Fake tracks among all candidates must meet the configured threshold. Errors and inconclusive files are not counted as Fake.
+3. Strong PCM cutoff alerts and suspicious DSD results count by default. Narrowed high frequencies and possible upsampling can be included using their own checkboxes.
+4. Automatic threads: HDD defaults to 1; SATA SSD up to 8, NVMe up to 16, unknown/network storage up to 2. Manual override is available.
+5. Start (开始分析) runs in the background. Stop (停止) waits for running file analyses and saves completed directory cache entries. Errors are viewable from the status row.
+
+## The four pages
+
+| Page (UI label) | Meaning |
+|---|---|
+| Current results (当前分析结果) | Pending suspicious directories from the current scan or a loaded report; review and decide what to do with each. |
+| History (历史分析列表) | Saved result snapshots. These are independent historical reports, not a live view of the music library. |
+| Marked (已标记目录) | Directories manually marked as suspicious, with a real skull prefix in their folder names. |
+| False Positive (误报目录) | Directories manually confirmed as false alarms; their folder names are unchanged. |
+
+### Current results (当前分析结果)
+
+Click a directory name or arrow to expand its track list. Unsampled tracks are listed too. Double-click a track or click **Spek** to inspect its spectrogram (configure the external Spek executable with **Spek 设置**).
+
+| Button | Effect |
+|---|---|
+| 全选 (Select all) | Select every displayed directory, including those loaded from history. |
+| 标记 (Mark) | After confirmation, add the literal `☠ ` prefix to each eligible directory's real name, remove it from pending results and record it in Marked. The skull appears red in the app; Windows Explorer controls its own text colors. |
+| 误报 (False Positive) | After confirmation, record the directory as manually cleared, remove it from pending results and place it in False Positive. Does not rename or delete files. |
+| 删除 (Delete) | Delete eligible selected directories after confirmation. The default is Recycle Bin; permanent deletion requires explicitly typing `DELETE`. Protected directories are skipped. |
+| 保存分析结果列表 (Save) | Save a dated snapshot of the current pending results to History. |
+| 清空列表 (Clear) | Clear the current results only. Does not delete music, history or cache entries. |
+
+Right-click a directory for **打开目录** (Open), **补做完整分析 / 重新完整分析** (Full recheck), **标记此目录**, **误报此目录**, and **删除此目录**. Individual actions target only the right-clicked directory, not other previously selected directories, and use the same safeguards as batch actions.
+
+### History (历史分析列表)
+
+Each entry shows its name, saved time, note and original result count.
+
+- **载入 (Load):** replace current results with that saved report and return to Current results.
+- **合并 (Merge):** merge with current results for the same work root; does not duplicate identical paths.
+- **改名/注释 (Edit):** change the report's display name and note.
+- **删除 (Delete):** move the saved report to the Recycle Bin, not the music.
+- **刷新 (Refresh):** reload the managed history catalogue.
+
+Loading or merging excludes directories still manually marked or confirmed false positive. History retains original detection data; successful FLK directory renames update its managed path references so tracks remain accessible. Reports from a different detector version remain reviewable but require rechecking before deletion. Older `.flk.json` reports can be copied into `FLK.history` alongside the executable.
+
+### Marked (已标记目录)
+
+A persistent list of directories marked with the skull prefix. Expand tracks, use Spek, or right-click to open the directory. Select one or more (or use Select all) and click **重置 (Reset)**, or right-click **重置此目录** to reset only that folder.
+
+Reset removes the real skull prefix and updates related path references in FLK. The original destination must not already exist; if it does, the operation fails without overwriting it. Marked directories are excluded from scans, even when bypassing the verification cache, until reset.
+
+### False Positive (误报目录)
+
+A persistent list of manually cleared directories. Expand tracks and inspect in Spek, or right-click the directory to open it. **重置 (Reset)** or **重置此目录** clears the manual confirmation without changing the folder name.
+
+An unchanged, confirmed false positive is excluded from ordinary scans and loaded reports across scan modes and detector updates. Changed audio metadata or an explicit bypass/full recheck invalidates that confirmation.
+
+### Reset behavior (both management pages)
+
+If the audio metadata is unchanged and the original verified detection evidence is still available, reset restores the original suspicious result to the pending list without decoding again. If audio has changed or a legacy record lacks sufficient evidence, reset clears the review status and the directory must be scanned again. Results for other working roots are retained for subsequent scans or report loads.
+
+## Cache and persistence
+
+- `FLK.cache.json`: verification cache and separately tracked manual review/restore records. Verification uses immediate audio filenames, file sizes, and write times; it does not hash audio content. Mode/settings or detector-source changes invalidate applicable automatic verification entries. File modifications with identical metadata are not detected by the signature.
+- `FLK.history/`: managed saved result snapshots. FLK's own successful renames update their paths. External backup copies are not rewritten.
+- `FakeLosslessKiller.json`: application settings, including work directory, analysis settings, Spek path and window size.
+
+Normal scans reuse verification entries. If a cached suspicious result is missing from the current list, load its saved report or enable **跳过验证缓存 (Bypass verification cache)** and rescan. The first completed directory is checkpointed immediately, then at most every five seconds; normal completion or Stop also saves the cache. Failed/incomplete scans are not cached.
+
+Existing skull and false-positive records from earlier builds migrate automatically where their paths are available in the cache or history. Preserve the data files when replacing the executable.
+
+## Safety
+
+- Only confirmed Mark/Reset operations change folder names; no audio data is modified. Work-root folders and symlink/reparse-point destinations are protected. Conflicting names are never overwritten.
+- FLK never automatically deletes music based on a scan. Delete is restricted to verified directories without subdirectories or links whose immediate entries still match the recorded snapshot. Permanent deletion removes verified direct files, not a recursive directory tree.
+- Recycle Bin failures are reported and never silently converted to permanent deletion. History deletion also uses the Recycle Bin.
+- Managed path references are updated by FLK's own rename operations. Moving folders externally can require a new scan; external history backups will retain their original paths.
+- A non-alert result does not establish genuine lossless or native Hi-Res provenance.
+
+## Build and test on Windows
+
 ```powershell
 cargo test --locked
 cargo test --manifest-path gui/Cargo.toml
 cargo build --release --manifest-path gui/Cargo.toml
 ```
 
-Notes: Windows GUI interaction, Spek compatibility, local HDD/SSD and network recycle behavior require real-machine validation. Upstream detection remains heuristic; review before deleting.
-
-Licensed GPL-3.0, as is the upstream engine.
+The original CLI remains a separate read-only tool. Licensed GPL-3.0, as is the upstream engine.

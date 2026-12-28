@@ -6,6 +6,19 @@
 
 Native GUI for recursive album screening, directory verification cache, historical results, external [Spek](https://github.com/rampageX/spek/releases) review and explicitly confirmed deletion. The original read-only CLI is documented below.
 
+## GUI workflow
+
+| Page | Purpose and actions |
+|---|---|
+| Current results (当前分析结果) | Review pending suspicious directories; expand tracks, open Spek, mark, confirm false positives, delete, save or clear the list. |
+| History (历史分析列表) | Load or merge saved results (same work directory), rename/edit notes, or recycle saved reports without deleting music. |
+| Marked (已标记目录) | Manage directories renamed with the real `☠ ` prefix. Reset removes the prefix and restores unchanged verified results to pending. |
+| False Positive (误报目录) | Manage manually cleared directories without changing their names. Reset cancels the confirmation and restores unchanged verified results to pending. |
+
+Mark and False Positive move successfully reviewed directories out of pending results. Both management pages support selection, batch Reset, track expansion and Spek. Right-click menus provide single-directory actions. Deletion is separate and requires explicit confirmation; Recycle Bin is the default. Managed records and path changes are stored automatically. Changed or unverifiable results require re-analysis after Reset.
+
+See the [GUI guide](gui/README.md) for every button, cache behavior, safeguards, and scan settings. The detector is heuristic; verify suspicious audio before deleting.
+
 # lossless-checker CLI
 
 [中文说明](./README.zh-CN.md)
