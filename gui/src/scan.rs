@@ -1,5 +1,5 @@
 use lossless_checker::{Finding, Inspection};
-use crate::persistence::{Cache, HistoryCatalog, Marker, ResultList, Rule};
+use crate::persistence::{Cache, HistoryCatalog, Marker, ResultList, Rule, Review, ReviewKind, ENGINE};
 use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Mutex}, time::{Duration, Instant, SystemTime}};
@@ -56,14 +56,14 @@ pub enum Event {
     Cached { path: PathBuf, marker: Marker },
     Cleared(PathBuf),
     ListLoaded { result: Result<ResultList, String>, merge: bool, suppressed: Vec<PathBuf> },
-    FalsePositives { confirmed: Vec<PathBuf>, errors: Vec<String> },
     HistoryUpdated { result: Result<HistoryCatalog, String>, message: String },
     Marked,
     Progress,
     Folder(Folder),
     Done { cancelled: bool, errors: Vec<String> },
     Deleted { removed: Vec<PathBuf>, errors: Vec<String> },
-    Renamed { moves: Vec<(PathBuf,PathBuf)>, skipped: usize, errors: Vec<String> },
+    ReviewsLoaded { result: Result<Vec<Review>, String> },
+    Reviewed { moves: Vec<(PathBuf,PathBuf)>, removed: Vec<PathBuf>, restored: Vec<Review>, recheck: usize, errors: Vec<String>, reset: bool },
 }
 fn reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() { return true; }
@@ -172,12 +172,13 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
     let mut errors = Vec::new();
     let mut cache = match cache_path.map(Cache::load) {
         Some(Ok(c)) => c,
-        Some(Err(e)) => { errors.push(format!("读取验证缓存失败，将重新扫描: {e}")); Cache::default() }
+        Some(Err(e)) => return Err(format!("读取验证缓存失败，为保护人工记录已停止: {e}")),
         None => Cache::default(),
     };
     let rule = Rule::from(opts);
     let mut hits = Vec::new();
     let mut empty = Vec::new();
+    let mut restored = Vec::new();
     let mut files = 0;
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) { break; }
@@ -189,19 +190,40 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
             Ok((rows, stamps, children)) => {
                 // Descendants remain independent even when this album is cached.
                 if !single { stack.extend(children.into_iter().rev()); }
+                let sig = signature(&stamps);
+                // Explicitly marked albums stay managed even when automatic cache is bypassed.
+                if (dir != root && is_marked(&dir)) || cache.reviews.get(&dir).is_some_and(|r|r.kind==ReviewKind::Marked) {
+                    cache.false_positives.remove(&dir);
+                    cache.restored.remove(&dir);
+                    if !cache.reviews.contains_key(&dir) {
+                        let folder=Folder{path:dir.clone(),rows,snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts};
+                        cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::Marked,root:root.clone(),folder,signature:sig,engine:ENGINE.into()});
+                    }
+                    empty.push(dir);
+                    continue;
+                }
                 if !rows.is_empty() {
-                    let sig = signature(&stamps);
                     if !bypass && !single && cache.false_positives.get(&dir).is_some_and(|m|Some(m)==sig.as_ref()) {
+                        if !cache.reviews.contains_key(&dir) {
+                            let folder=Folder{path:dir.clone(),rows,snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts};
+                            cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::FalsePositive,root:root.clone(),folder,signature:sig.clone(),engine:ENGINE.into()});
+                        }
                         hits.push((dir, Marker { signature: sig.unwrap(), rule:rule.clone(), matched:false }));
                         continue;
                     }
                     cache.false_positives.remove(&dir);
+                    cache.reviews.remove(&dir);
                     if !bypass && !single {
+                        if let Some(r)=cache.restored.get(&dir).filter(|r|r.engine==ENGINE && r.signature==sig && Rule::from(r.folder.options)==rule) {
+                            restored.push(r.folder.clone());
+                            continue;
+                        }
                         if let Some(marker) = cache.entries.get(&dir).filter(|m| Some(&m.signature) == sig.as_ref() && m.rule == rule) {
                             hits.push((dir, marker.clone()));
                             continue;
                         }
                     }
+                    cache.restored.remove(&dir);
                     // A failed, changed or cancelled recheck must not leave a valid old marker.
                     cache.entries.remove(&dir);
                     let indices = if opts.quick { sample_indices(rows.len(), opts.samples) } else { (0..rows.len()).collect() };
@@ -210,6 +232,8 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
                 } else {
                     cache.entries.remove(&dir);
                     cache.false_positives.remove(&dir);
+                    cache.reviews.remove(&dir);
+                    cache.restored.remove(&dir);
                     empty.push(dir);
                 }
             }
@@ -219,9 +243,10 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
             }
         }
     }
-    let _ = tx.send(Event::Plan { root, dirs: plans.len(), files, cached: hits.len() });
+    let _ = tx.send(Event::Plan { root, dirs: plans.len(), files, cached: hits.len()+restored.len() });
     for (path, marker) in hits { let _ = tx.send(Event::Cached { path, marker }); }
     for path in empty { let _ = tx.send(Event::Cleared(path)); }
+    for folder in restored {let _=tx.send(Event::Folder(folder));}
     let cache = Mutex::new(Checkpoint {cache, path:cache_path, last:None});
     let decode_errors = Mutex::new(Vec::<String>::new());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build().map_err(|e| e.to_string())?;
@@ -295,6 +320,27 @@ pub fn live_signature(root:&Path,path:&Path)->Result<String,String>{
     if rows.is_empty(){return Err("目录没有可识别音频".into());}
     signature(&stamps).ok_or_else(||"无法读取音频修改时间".into())
 }
+pub fn review_folder(path:&Path,opts:Options)->Folder{
+    let rows=list(path).map(|(rows,_,_)|rows).unwrap_or_default();
+    Folder{path:path.to_path_buf(),rows,snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts}
+}
+pub fn reset_mark(root:&Path,path:&Path)->Result<PathBuf,String>{
+    if path==root || !path.starts_with(root) || fs::canonicalize(root).ok().as_deref()!=Some(root)
+        || fs::canonicalize(path).ok().as_deref()!=Some(path) {
+        return Err("目录已移动或超出工作范围".into());
+    }
+    let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !meta.is_dir() || reparse(&meta){return Err("禁止重命名链接目录".into());}
+    let name=path.file_name().and_then(|n|n.to_str()).and_then(|s|s.strip_prefix(MARK_PREFIX)).filter(|n|!n.is_empty()).ok_or("目录没有 FLK 标记")?;
+    let to=path.with_file_name(name);
+    match fs::symlink_metadata(&to){
+        Ok(_)=>return Err("原目录名已存在，不会覆盖".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.to_string()),
+    }
+    fs::rename(path,&to).map_err(|e|e.to_string())?;
+    Ok(to)
+}
 pub fn confirm_false_positive(root:&Path,folder:&Folder)->Result<String,String>{
     let sig=live_signature(root,&folder.path)?;
     if let Some(old)=folder.snapshot.as_ref().and_then(|s|signature(s)){
@@ -304,7 +350,7 @@ pub fn confirm_false_positive(root:&Path,folder:&Folder)->Result<String,String>{
 }
 pub const MARK_PREFIX: &str = "☠ ";
 pub fn is_marked(path: &Path) -> bool {
-    path.file_name().is_some_and(|n|n.to_string_lossy().starts_with('☠'))
+    path.file_name().is_some_and(|n|n.to_string_lossy().starts_with(MARK_PREFIX))
 }
 pub fn remap_path(path: &Path, from: &Path, to: &Path) -> PathBuf {
     match path.strip_prefix(from) {
@@ -611,6 +657,53 @@ mod tests {
         assert!(Cache::load(&cache_path).unwrap().suppress_confirmed(&mut report).is_empty());
         assert!(scan(full,false).iter().any(|e|matches!(e,Event::Folder(_))));
         assert!(!Cache::load(&cache_path).unwrap().false_positives.contains_key(&album));
+    }
+    #[test] fn review_pages_reset_and_restore() {
+        use crate::review;
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");
+        fs::create_dir_all(root.join("a")).unwrap();fs::create_dir_all(root.join("b")).unwrap();
+        let root=root.canonicalize().unwrap();let a=root.join("a");let b=root.join("b");
+        tone(&a.join("1.wav"),10000.0);tone(&b.join("2.wav"),10000.0);
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let cache_path=tmp.path().join("cache.json");let history=tmp.path().join("history");
+        let scan=|bypass|{
+            let (tx,rx)=std::sync::mpsc::channel();
+            assert!(run(root.clone(),None,opts,false,&AtomicBool::new(false),&tx,Some(&cache_path),bypass).unwrap().is_empty());
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let folders:Vec<_>=scan(false).into_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect();
+        assert_eq!(folders.len(),2);
+        let saved=crate::persistence::save_history(&history,ResultList::new(root.clone(),folders.clone())).unwrap();
+        let fa=folders.iter().find(|f|f.path==a).unwrap().clone();
+        let fb=folders.iter().find(|f|f.path==b).unwrap().clone();
+        assert!(matches!(review::apply(&cache_path,&history,&root,vec![fa],ReviewKind::Marked),Event::Reviewed{ref errors,ref removed,..} if errors.is_empty() && removed.len()==1));
+        assert!(matches!(review::apply(&cache_path,&history,&root,vec![fb],ReviewKind::FalsePositive),Event::Reviewed{ref errors,ref removed,..} if errors.is_empty() && removed.len()==1));
+        let marked=root.join("☠ a");
+        assert!(marked.exists() && !a.exists());
+        let catalog=review::catalog(&cache_path,&history,opts).unwrap();
+        assert_eq!(catalog.len(),2);
+        let mut report=crate::persistence::load_history(&history,&saved).unwrap();
+        assert_eq!(Cache::load(&cache_path).unwrap().suppress_confirmed(&mut report).len(),2);
+        assert!(!scan(false).iter().any(|e|matches!(e,Event::Folder(_))));
+        fs::create_dir(&a).unwrap();
+        assert!(matches!(review::reset(&cache_path,&history,vec![marked.clone()]),Event::Reviewed{ref errors,ref removed,..} if !errors.is_empty() && removed.is_empty()));
+        fs::remove_dir(&a).unwrap();
+        assert!(matches!(review::reset(&cache_path,&history,vec![marked.clone(),b.clone()]),Event::Reviewed{ref errors,ref restored,recheck:0,..} if errors.is_empty() && restored.len()==2));
+        assert!(a.exists() && !marked.exists());
+        let cache=Cache::load(&cache_path).unwrap();
+        assert!(cache.reviews.is_empty() && cache.false_positives.is_empty());
+        assert_eq!(cache.restored.len(),2);
+        let report=crate::persistence::load_history(&history,&saved).unwrap();
+        assert!(report.folders.iter().all(|f|f.path.exists() && f.rows.iter().all(|r|r.path.exists())));
+        let events=scan(false);
+        assert_eq!(events.iter().filter(|e|matches!(e,Event::Folder(_))).count(),2);
+        assert!(!events.iter().any(|e|matches!(e,Event::Progress)));
+        let f=cache.restored[&b].folder.clone();
+        review::apply(&cache_path,&history,&root,vec![f],ReviewKind::FalsePositive);
+        tone(&b.join("new.wav"),10000.0);
+        assert!(matches!(review::reset(&cache_path,&history,vec![b.clone()]),Event::Reviewed{recheck:1,ref restored,..} if restored.is_empty()));
+        assert!(scan(false).iter().any(|e|matches!(e,Event::Folder(f) if f.path==b)));
     }
     #[test] fn marking_loaded_results_and_paths() {
         let tmp=tempfile::tempdir().unwrap();

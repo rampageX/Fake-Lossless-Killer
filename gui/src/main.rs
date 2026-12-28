@@ -2,6 +2,8 @@
 mod scan;
 mod storage;
 mod persistence;
+mod review;
+use persistence::{Review,ReviewKind};
 
 use eframe::egui;
 use lossless_checker::Finding;
@@ -44,6 +46,8 @@ fn size(bytes: u64) -> String {
     if bytes >= 1<<30 { format!("{:.2} GiB", bytes as f64 / (1u64<<30) as f64) }
     else { format!("{:.1} MiB", bytes as f64 / (1u64<<20) as f64) }
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Page { Current, History, Marked, FalsePositive }
 struct App {
     cfg: Config, root: Option<PathBuf>,
     results: BTreeMap<PathBuf, Folder>, selected: BTreeSet<PathBuf>, expanded: BTreeSet<PathBuf>,
@@ -51,7 +55,7 @@ struct App {
     total: usize, done: usize, dirs: usize, cached: usize, marked: usize, missing_cached: BTreeMap<PathBuf,persistence::Marker>, scanning: bool, status: String, disk: String, errors: Vec<String>, show_errors: bool,
     confirm: bool, confirm_mark: bool, confirm_false: bool, permanent: bool, typed: String,
     pending_list_delete: Option<persistence::HistoryRow>, confirm_clear: bool,
-    history_page: bool, history: Vec<persistence::HistoryRow>, history_errors: Vec<String>, history_edit: Option<persistence::HistoryRow>,
+    page: Page, reviews:Vec<Review>, review_selected:BTreeSet<PathBuf>, review_expanded:BTreeSet<PathBuf>, confirm_reset:bool, history: Vec<persistence::HistoryRow>, history_errors: Vec<String>, history_edit: Option<persistence::HistoryRow>,
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
@@ -72,7 +76,7 @@ impl App {
         Self { cfg, root: None, results: BTreeMap::new(), selected: BTreeSet::new(), expanded: BTreeSet::new(),
             rx: None, cancel: Arc::new(AtomicBool::new(false)), busy: false, deleting: false, total: 0, done: 0, dirs: 0, cached: 0, marked: 0, missing_cached: BTreeMap::new(), scanning: false,
             status: "请选择工作目录".into(), disk: "待识别".into(), errors: vec![], show_errors: false,
-            confirm: false, confirm_mark: false, confirm_false: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false, history_page:false, history:vec![],history_errors:vec![],history_edit:None }
+            confirm: false, confirm_mark: false, confirm_false: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false, page:Page::Current,reviews:vec![],review_selected:BTreeSet::new(),review_expanded:BTreeSet::new(),confirm_reset:false, history:vec![],history_errors:vec![],history_edit:None }
     }
     fn options(&self, full: bool) -> Options {
         Options { quick: self.cfg.quick && !full, samples: self.cfg.samples.clamp(1,1000),
@@ -150,33 +154,48 @@ impl App {
                     self.status=format!("已删除 {count} 个目录，失败 {}",self.errors.len());
                     self.busy=false; self.deleting=false; self.rx=None; break;
                 }
-                Event::Renamed {moves,skipped,errors}=>{
+                Event::ReviewsLoaded {result}=>{
+                    match result{
+                        Ok(rows)=>{self.reviews=rows;self.review_selected.clear();self.status="人工处理记录已载入".into();self.errors.clear();}
+                        Err(e)=>{self.errors=vec![e];self.status="载入人工处理记录失败".into();}
+                    }
+                    self.busy=false;self.rx=None;break;
+                }
+                Event::Reviewed {moves,removed,restored,recheck,errors,reset}=>{
+                    let count=removed.len();
+                    for p in &removed {self.remove_result(p);}
                     for (from,to) in &moves {
-                        let mut untouched=BTreeMap::new();
-                        let mut moved=vec![];
-                        for (_,mut f) in std::mem::take(&mut self.results) {
-                            let was_moved=f.path.starts_with(from);
+                        for (_,mut f) in std::mem::take(&mut self.results){
                             scan::remap_folder(&mut f,from,to);
-                            if was_moved {moved.push(f);}else{untouched.insert(f.path.clone(),f);}
+                            self.results.insert(f.path.clone(),f);
                         }
-                        for f in moved {untouched.insert(f.path.clone(),f);}
-                        self.results=untouched;
                         self.expanded=std::mem::take(&mut self.expanded).into_iter().map(|p|scan::remap_path(&p,from,to)).collect();
                         self.missing_cached=std::mem::take(&mut self.missing_cached).into_iter().map(|(p,m)|(scan::remap_path(&p,from,to),m)).collect();
                     }
-                    self.selected.clear();self.errors=errors;
-                    self.status=format!("已标记 {} 个目录，已有标记 {} 个，错误 {}",moves.len(),skipped,self.errors.len());
+                    self.reviews.retain(|r|!removed.contains(&r.folder.path));
+                    for (from,to) in &moves{
+                        for r in &mut self.reviews{
+                            r.root=scan::remap_path(&r.root,from,to);
+                            scan::remap_folder(&mut r.folder,from,to);
+                        }
+                    }
+                    let mut queued=0;
+                    if reset{
+                        if self.root.is_none(){
+                            if let Some(first)=restored.first(){self.root=Some(first.root.clone());self.cfg.root=friendly(&first.root);}
+                        }
+                        for r in restored{
+                            if self.root.as_ref().is_some_and(|root|r.folder.path.starts_with(root)){
+                                self.results.insert(r.folder.path.clone(),r.folder);
+                            }else{queued+=1;}
+                        }
+                    }
+                    self.selected.clear();self.review_selected.clear();self.errors=errors;
+                    self.status=if reset{format!("已重置 {count} 个 · 需重扫 {recheck} · 其他工作目录待恢复 {queued} · 错误 {}",self.errors.len())}else{format!("已处理 {count} 个目录 · 错误 {}",self.errors.len())};
                     self.busy=false;self.deleting=false;self.rx=None;break;
                 }
-                Event::FalsePositives {confirmed,errors}=>{
-                    let count=confirmed.len();
-                    for p in confirmed{self.remove_result(&p);}
-                    self.selected.clear();self.errors=errors;
-                    self.status=format!("已确认误报 {count} 个目录，错误 {}",self.errors.len());
-                    self.busy=false;self.rx=None;break;
-                }
                 Event::ListLoaded {result,merge,suppressed}=>{
-                    match result.and_then(|list| {self.apply_list(list,merge)?;let count=suppressed.len();for p in suppressed{self.remove_result(&p);}if count>0{self.status.push_str(&format!(" · 已排除误报 {count} 个"));}Ok(())}) {Ok(())=>self.history_page=false,Err(e)=>self.status=format!("载入列表失败: {e}")}
+                    match result.and_then(|list| {self.apply_list(list,merge)?;let count=suppressed.len();for p in suppressed{self.remove_result(&p);}if count>0{self.status.push_str(&format!(" · 已排除人工处理 {count} 个"));}Ok(())}) {Ok(())=>self.page=Page::Current,Err(e)=>self.status=format!("载入列表失败: {e}")}
                     self.busy=false;self.rx=None;break;
                 }
                 Event::HistoryUpdated {result,message}=>{
@@ -245,11 +264,28 @@ impl App {
     fn load_list(&mut self, path: PathBuf, merge: bool) {
         self.list_job(move||{
             let mut suppressed=vec![];
-            let result=persistence::load_history(&persistence::history_dir(),&path).map(|mut list|{
-                if let Ok(cache)=persistence::Cache::load(&persistence::beside_exe("FLK.cache.json")){
-                    suppressed=cache.suppress_confirmed(&mut list);
+            let result=persistence::load_history(&persistence::history_dir(),&path).and_then(|mut list|{
+                let path=persistence::beside_exe("FLK.cache.json");
+                let mut cache=persistence::Cache::load(&path)?;
+                review::import_list(&mut cache,&list.root,&list.folders);
+                // A confirmed false positive with changed audio becomes pending again.
+                for f in &list.folders {
+                    if let Some(sig)=cache.false_positives.get(&f.path){
+                        if scan::live_signature(&list.root,&f.path).is_ok_and(|live|&live!=sig){
+                            cache.false_positives.remove(&f.path);cache.reviews.remove(&f.path);cache.entries.remove(&f.path);
+                        }
+                    }
                 }
-                list
+                suppressed=cache.suppress_confirmed(&mut list);
+                let mut seen:BTreeSet<_>=list.folders.iter().map(|f|f.path.clone()).collect();
+                for r in cache.restored.values(){
+                    if r.folder.path.starts_with(&list.root) && r.engine==persistence::ENGINE && !seen.contains(&r.folder.path)
+                        && scan::live_signature(&list.root,&r.folder.path).ok()==r.signature{
+                        seen.insert(r.folder.path.clone());list.folders.push(r.folder.clone());
+                    }
+                }
+                cache.save(&path)?;
+                Ok(list)
             });
             Event::ListLoaded {result,merge,suppressed}
         });
@@ -303,65 +339,73 @@ impl App {
         let Some(root)=self.root.as_ref() else{return vec![];};
         self.selected.iter().filter(|p|self.results.get(*p).is_some_and(|f|scan::deletable(root,f))).cloned().collect()
     }
-    fn false_selected(&mut self){
-        let Some(root)=self.root.clone() else{return;};
-        let folders:Vec<_>=self.selected.iter().filter_map(|p|self.results.get(p).cloned()).collect();
-        self.confirm_false=false;self.busy=true;self.scanning=false;self.deleting=false;
-        self.status="正在保存人工确认…".into();
-        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
-        std::thread::spawn(move||{
-            let path=persistence::beside_exe("FLK.cache.json");
-            let mut confirmed=vec![];let mut errors=vec![];
-            match persistence::Cache::load(&path){
-                Ok(mut cache)=>{
-                    for f in folders{
-                        match scan::confirm_false_positive(&root,&f){
-                            Ok(sig)=>{
-                                cache.entries.remove(&f.path);
-                                cache.false_positives.insert(f.path.clone(),sig);
-                                confirmed.push(f.path);
-                            }
-                            Err(e)=>errors.push(format!("{}: {e}",friendly(&f.path))),
-                        }
-                    }
-                    if !confirmed.is_empty(){
-                        if let Err(e)=cache.save(&path){confirmed.clear();errors.push(format!("保存误报记录失败: {e}"));}
-                    }
-                }
-                Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
-            }
-            let _=tx.send(Event::FalsePositives{confirmed,errors});
-        });
+    fn refresh_reviews(&mut self){
+        let opts=self.options(false);
+        self.list_job(move||Event::ReviewsLoaded{result:review::catalog(&persistence::beside_exe("FLK.cache.json"),&persistence::history_dir(),opts)});
     }
-    fn mark_selected(&mut self){
+    fn review_selected(&mut self,kind:ReviewKind){
         let Some(root)=self.root.clone() else{return;};
-        let mut folders:Vec<_>=self.selected.iter().filter_map(|p|self.results.get(p).cloned()).collect();
-        if folders.is_empty(){return;}
-        // Deepest first: marking a parent then cannot invalidate the old child path.
-        folders.sort_by_key(|f|std::cmp::Reverse(f.path.components().count()));
-        self.confirm_mark=false;self.busy=true;self.scanning=false;self.deleting=false;
-        self.status="正在标记目录并更新记录…".into();
-        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
-        std::thread::spawn(move||{
-            let mut moves=vec![];
-            let mut skipped=0;
-            let mut errors=vec![];
-            for f in folders {
-                match scan::mark_folder(&root,&f) {
-                    Ok(Some(to))=>moves.push((f.path,to)),
-                    Ok(None)=>skipped+=1,
-                    Err(e)=>errors.push(format!("{}: {e}",friendly(&f.path))),
+        let folders=self.selected.iter().filter_map(|p|self.results.get(p).cloned()).collect();
+        self.confirm_false=false;self.confirm_mark=false;
+        self.list_job(move||review::apply(&persistence::beside_exe("FLK.cache.json"),&persistence::history_dir(),&root,folders,kind));
+    }
+    fn reset_selected(&mut self){
+        self.confirm_reset=false;
+        let paths=self.review_selected.iter().cloned().collect();
+        self.list_job(move||review::reset(&persistence::beside_exe("FLK.cache.json"),&persistence::history_dir(),paths));
+    }
+    fn reviews_ui(&mut self,ui:&mut egui::Ui,action:&mut Option<Action>){
+        let kind=if self.page==Page::Marked{ReviewKind::Marked}else{ReviewKind::FalsePositive};
+        let records:Vec<_>=self.reviews.iter().filter(|r|r.kind==kind).collect();
+        let enabled=!self.busy && !self.confirm_reset;
+        ui.horizontal(|ui|{
+            ui.heading(if kind==ReviewKind::Marked{"已标记目录"}else{"误报目录"});
+            ui.weak(format!("{} 个",records.len()));
+            let mut all=!records.is_empty() && records.iter().all(|r|self.review_selected.contains(&r.folder.path));
+            if ui.add_enabled(enabled && !records.is_empty(),egui::Checkbox::new(&mut all,"全选")).changed(){
+                if all{self.review_selected.extend(records.iter().map(|r|r.folder.path.clone()));}else{self.review_selected.clear();}
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                if ui.add_enabled(enabled && !self.review_selected.is_empty(),egui::Button::new(format!("重置 ({})",self.review_selected.len()))).clicked(){self.confirm_reset=true;}
+            });
+        });
+        ui.separator();
+        if records.is_empty(){ui.weak(if self.busy{"正在读取记录…"}else{"暂无记录"});return;}
+        let rows:Vec<_>=records.iter().flat_map(|r|std::iter::once((*r,None)).chain((0..if self.review_expanded.contains(&r.folder.path){r.folder.rows.len()}else{0}).map(move|i|(*r,Some(i))))).collect();
+        egui::ScrollArea::vertical().auto_shrink([false,false]).show_rows(ui,27.0,rows.len(),|ui,range|{
+            for i in range {
+                let (r,index)=rows[i];let f=&r.folder;let p=&f.path;
+                if let Some(index)=index{
+                    let row=&f.rows[index];
+                    ui.horizontal(|ui|{
+                        ui.add_space(40.0);
+                        let detail=row.inspection.as_ref().map(|v|format!("{} {}",finding(v.finding),v.detail)).unwrap_or_else(||"未检测".into());
+                        let w=(ui.available_width()-225.0).max(90.0);
+                        let label=ui.add_sized([w,22.0],egui::Label::new(row.path.file_name().unwrap_or_default().to_string_lossy()).truncate().sense(egui::Sense::click()));
+                        if label.double_clicked(){*action=Some(Action::Spek(row.path.clone()));}
+                        label.on_hover_text(friendly(&row.path));
+                        ui.add_sized([135.0,22.0],egui::Label::new(&detail).truncate()).on_hover_text(detail);
+                        if ui.small_button("Spek ↗").clicked(){*action=Some(Action::Spek(row.path.clone()));}
+                    });
+                }else{
+                    ui.horizontal(|ui|{
+                        let mut checked=self.review_selected.contains(p);
+                        if ui.add_enabled(enabled,egui::Checkbox::without_text(&mut checked)).changed(){
+                            if checked{self.review_selected.insert(p.clone());}else{self.review_selected.remove(p);}
+                        }
+                        if ui.small_button(if self.review_expanded.contains(p){"▾"}else{"▸"}).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){
+                            if !self.review_expanded.remove(p){self.review_expanded.insert(p.clone());}
+                        }
+                        let w=(ui.available_width()-100.0).max(90.0);
+                        let label=ui.add_sized([w,22.0],egui::Label::new(egui::RichText::new(friendly(p)).color(if kind==ReviewKind::Marked{egui::Color32::LIGHT_RED}else{egui::Color32::from_rgb(120,195,145)})).truncate().sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if label.clicked(){if !self.review_expanded.remove(p){self.review_expanded.insert(p.clone());}}
+                        label.on_hover_text(friendly(p)).context_menu(|ui|{
+                            if ui.button("打开目录").clicked(){*action=Some(Action::Open(p.clone()));ui.close_menu();}
+                        });
+                        ui.weak(format!("{} 首",f.rows.len()));
+                    });
                 }
             }
-            if !moves.is_empty(){
-                let path=persistence::beside_exe("FLK.cache.json");
-                match persistence::Cache::load(&path){
-                    Ok(mut cache)=>{cache.remap(&moves);if let Err(e)=cache.save(&path){errors.push(format!("更新验证缓存失败: {e}"));}},
-                    Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
-                }
-                errors.extend(persistence::remap_history(&persistence::history_dir(),&moves));
-            }
-            let _=tx.send(Event::Renamed{moves,skipped,errors});
         });
     }
     fn delete(&mut self) {
@@ -384,7 +428,7 @@ impl App {
                 match persistence::Cache::load(&cache_path) {
                     Ok(mut c)=>{
                         let mut changed=false;
-                        for p in &removed {changed |= c.entries.remove(p).is_some();changed |= c.false_positives.remove(p).is_some();}
+                        for p in &removed {changed |= c.entries.remove(p).is_some();changed |= c.false_positives.remove(p).is_some();changed |= c.restored.remove(p).is_some();}
                         if changed {if let Err(e)=c.save(&cache_path){errors.push(format!("更新验证缓存失败: {e}"));}}
                     }
                     Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
@@ -423,10 +467,15 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("setup").show(ctx,|ui|{
             ui.add_space(5.0);
             ui.horizontal(|ui|{
-                let active=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && self.history_edit.is_none();
-                if ui.add_enabled(active,egui::SelectableLabel::new(!self.history_page,"当前分析结果")).clicked(){self.history_page=false;}
-                if ui.add_enabled(active,egui::SelectableLabel::new(self.history_page,"历史分析列表")).clicked() && !self.history_page {
-                    self.history_page=true;self.refresh_history();
+                let active=!self.confirm_reset && !self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && self.history_edit.is_none();
+                if ui.add_enabled(active,egui::SelectableLabel::new(self.page==Page::Current,"当前分析结果")).clicked(){self.page=Page::Current;}
+                if ui.add_enabled(active,egui::SelectableLabel::new(self.page==Page::History,"历史分析列表")).clicked() && self.page!=Page::History {
+                    self.page=Page::History;self.refresh_history();
+                }
+                for (page,label) in [(Page::Marked,"已标记目录"),(Page::FalsePositive,"误报目录")]{
+                    if ui.add_enabled(active,egui::SelectableLabel::new(self.page==page,label)).clicked() && self.page!=page{
+                        self.page=page;self.review_selected.clear();self.review_expanded.clear();self.refresh_reviews();
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.button("Spek 设置").clicked(){self.choose_spek();}
@@ -434,10 +483,11 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
-            if self.history_page {
+            if self.page!=Page::Current {
                 ui.horizontal(|ui|{
                     ui.label(&self.status);
-                    if !self.history_errors.is_empty() && ui.button(format!("错误 ({})",self.history_errors.len())).clicked(){self.show_errors=true;}
+                    let errors=if self.page==Page::History{&self.history_errors}else{&self.errors};
+                    if !errors.is_empty() && ui.button(format!("错误 ({})",errors.len())).clicked(){self.show_errors=true;}
                 });
                 return;
             }
@@ -487,7 +537,7 @@ impl eframe::App for App {
                 self.status="正在停止并保存已完成目录缓存，请稍后关闭…".into();
             } else { self.status="后台任务未完成，请稍后关闭…".into(); }
         }
-        if !self.history_page {egui::TopBottomPanel::bottom("summary").show(ctx,|ui|{
+        if self.page==Page::Current {egui::TopBottomPanel::bottom("summary").show(ctx,|ui|{
             let count:usize=self.results.values().map(|f|f.rows.len()).sum();
             let bytes:u64=self.results.values().map(|f|f.bytes()).sum();
             ui.label(format!("可疑目录 {} · 涉及音频 {} · {}",self.results.len(),count,size(bytes)));
@@ -498,7 +548,8 @@ impl eframe::App for App {
         });}
         let mut action=None;
         egui::CentralPanel::default().show(ctx,|ui|{
-            if self.history_page {self.history_ui(ui);return;}
+            if self.page==Page::History {self.history_ui(ui);return;}
+            if self.page!=Page::Current {self.reviews_ui(ui,&mut action);return;}
             ui.horizontal(|ui|{
                 ui.heading("Fake 目录");
                 let all:Vec<_>=self.results.keys().cloned().collect();
@@ -611,20 +662,30 @@ impl eframe::App for App {
         if self.confirm_mark {
             egui::Window::new("确认标记目录").collapsible(false).resizable(true).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
                 ui.label(format!("为选中的 {} 个目录名称添加前缀「☠ 」",self.selected.len()));
-                ui.weak("只重命名目录，不修改音频；已标记目录不会重复添加。");
+                ui.weak("只重命名目录，不修改音频；成功后移入已标记目录页。");
                 ui.horizontal(|ui|{
                     if ui.button("取消").clicked(){self.confirm_mark=false;}
-                    if ui.button("标记").clicked(){self.mark_selected();}
+                    if ui.button("标记").clicked(){self.review_selected(ReviewKind::Marked);}
                 });
             });
         }
         if self.confirm_false {
             egui::Window::new("确认误报").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
                 ui.label(format!("将 {} 个选中目录标记为人工确认的误报？",self.selected.len()));
-                ui.weak("不改名、不删文件；移出结果列表。音频变化或跳过缓存重扫后重新判定。");
+                ui.weak("不改名、不删文件；移入误报目录页。音频变化或跳过缓存重扫后重新判定。");
                 ui.horizontal(|ui|{
                     if ui.button("取消").clicked(){self.confirm_false=false;}
-                    if ui.button("确认误报").clicked(){self.false_selected();}
+                    if ui.button("确认误报").clicked(){self.review_selected(ReviewKind::FalsePositive);}
+                });
+            });
+        }
+        if self.confirm_reset {
+            egui::Window::new("重置人工标记").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label(format!("重置 {} 个目录？",self.review_selected.len()));
+                ui.weak("已标记目录会移除骷髅前缀；未变化的原始结果恢复待处理，其他需重新扫描。");
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.confirm_reset=false;}
+                    if ui.button("重置").clicked(){self.reset_selected();}
                 });
             });
         }
@@ -672,7 +733,7 @@ impl eframe::App for App {
         }
         if self.show_errors {
             egui::Window::new("处理错误").open(&mut self.show_errors).resizable(true).show(ctx,|ui|{
-                egui::ScrollArea::vertical().max_height(320.0).show(ui,|ui|{for error in if self.history_page{&self.history_errors}else{&self.errors}{ui.label(error);}});
+                egui::ScrollArea::vertical().max_height(320.0).show(ui,|ui|{for error in if self.page==Page::History{&self.history_errors}else{&self.errors}{ui.label(error);}});
             });
         }
     }

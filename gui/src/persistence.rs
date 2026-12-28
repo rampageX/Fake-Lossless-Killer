@@ -46,16 +46,30 @@ pub struct Marker {
     pub rule: Rule,
     pub matched: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewKind { Marked, FalsePositive }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Review {
+    pub kind: ReviewKind,
+    pub root: PathBuf,
+    pub folder: Folder,
+    pub signature: Option<String>,
+    pub engine: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Cache {
     schema: u32,
     engine: String,
     pub entries: BTreeMap<PathBuf, Marker>,
     #[serde(default)]
     pub false_positives: BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    pub reviews: BTreeMap<PathBuf, Review>,
+    #[serde(default)]
+    pub restored: BTreeMap<PathBuf, Review>,
 }
 impl Default for Cache {
-    fn default() -> Self { Self { schema: SCHEMA, engine: ENGINE.into(), entries: BTreeMap::new(), false_positives: BTreeMap::new() } }
+    fn default() -> Self { Self { schema: SCHEMA, engine: ENGINE.into(), entries: BTreeMap::new(), false_positives: BTreeMap::new(), reviews:BTreeMap::new(), restored:BTreeMap::new() } }
 }
 impl Cache {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -66,11 +80,20 @@ impl Cache {
         };
         let cache: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
         if cache.schema != SCHEMA { Ok(Self::default()) } else if cache.engine != ENGINE {
-            Ok(Self { false_positives: cache.false_positives, ..Self::default() })
+            Ok(Self { false_positives: cache.false_positives, reviews:cache.reviews, restored:cache.restored, ..Self::default() })
         } else { Ok(cache) }
     }
     pub fn remap(&mut self, moves:&[(PathBuf,PathBuf)]) {
         for (from,to) in moves {
+            for map in [&mut self.reviews,&mut self.restored] {
+                let mut next=BTreeMap::new();
+                for (_,mut r) in std::mem::take(map) {
+                    r.root=crate::scan::remap_path(&r.root,from,to);
+                    crate::scan::remap_folder(&mut r.folder,from,to);
+                    next.insert(r.folder.path.clone(),r);
+                }
+                *map=next;
+            }
             let keys:Vec<_>=self.false_positives.keys().filter(|p|p.starts_with(from)).cloned().collect();
             for key in keys {
                 if let Some(sig)=self.false_positives.remove(&key) {
@@ -89,8 +112,8 @@ impl Cache {
         let root=&list.root;
         let mut suppressed=vec![];
         list.folders.retain(|f|{
-            let exclude=self.false_positives.get(&f.path).is_some_and(|sig|
-                crate::scan::live_signature(root,&f.path).is_ok_and(|live|&live==sig));
+            let exclude=crate::scan::is_marked(&f.path) || self.reviews.get(&f.path).is_some_and(|r|r.kind==ReviewKind::Marked) || self.false_positives.get(&f.path).is_some_and(|sig|
+                crate::scan::live_signature(root,&f.path).map_or(true,|live|&live==sig));
             if exclude{suppressed.push(f.path.clone());}
             !exclude
         });
