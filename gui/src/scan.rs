@@ -198,7 +198,7 @@ pub fn delete_folder(root: &Path, f: &Folder, permanent: bool) -> Result<(), Str
 mod tests {
     use super::*;
     #[test] fn sampling() {
-        assert_eq!(sample_indices(0,3), vec![]);
+        assert!(sample_indices(0,3).is_empty());
         assert_eq!(sample_indices(2,3), vec![0,1]);
         assert_eq!(sample_indices(7,3), vec![0,3,6]);
         assert_eq!(sample_indices(10,1), vec![5]);
