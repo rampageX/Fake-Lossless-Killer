@@ -1,13 +1,13 @@
 name: Publish Windows GUI
 on:
   push:
-    branches: ["release/gui-v*"]
+    branches: ["test/gui"]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   windows:
-    if: github.repository == 'rampageX/Fake-Lossless-Killer' && startsWith(github.ref_name, 'release/gui-v')
+    if: github.repository == 'rampageX/Fake-Lossless-Killer' && github.ref_name == 'test/gui' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release FLK GUI '))
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -22,7 +22,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path gui/Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
-          if ($env:GITHUB_REF_NAME -ne "release/gui-v$version") { throw "Branch/version mismatch" }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid GUI version" }
           "VERSION=$version" >> $env:GITHUB_ENV
       - name: Test engine and CLI
         run: cargo test --locked
@@ -82,7 +82,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#release/}"
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' gui/Cargo.toml | head -1)
+          test -n "$version"
+          tag="gui-v$version"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release already exists; refusing to overwrite."
             exit 1
@@ -92,7 +94,7 @@ jobs:
       - name: Clean up merged test and release branches
         run: |
           set -euo pipefail
-          for branch in test/gui "$GITHUB_REF_NAME"; do
+          for branch in test/gui; do
             ref="refs/heads/$branch"
             remote=$(git ls-remote origin "$ref" | cut -f1)
             if [ -n "$remote" ]; then
