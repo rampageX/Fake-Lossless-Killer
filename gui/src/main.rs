@@ -180,7 +180,7 @@ impl eframe::App for App {
                 });
             });
             ui.add_space(4.0);
-            ui.add_enabled_ui(!self.busy,|ui| {
+            ui.add_enabled_ui(!self.busy && !self.confirm,|ui| {
                 ui.horizontal(|ui|{
                     ui.label("工作目录");
                     let width=(ui.available_width()-80.0).max(100.0);
@@ -206,7 +206,7 @@ impl eframe::App for App {
                 });
             });
             ui.horizontal(|ui|{
-                if ui.add_enabled(!self.busy && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
+                if ui.add_enabled(!self.busy && !self.confirm && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
                 if ui.add_enabled(self.busy && !self.deleting && !self.cancel.load(Ordering::Relaxed),egui::Button::new("停止")).clicked(){
                     self.cancel.store(true,Ordering::Relaxed);self.status="正在停止，等待当前文件完成…".into();
                 }
@@ -217,6 +217,16 @@ impl eframe::App for App {
             ui.add(egui::ProgressBar::new(ratio.clamp(0.0,1.0)).text(format!("{} / {} 文件 · {} 目录",self.done,self.total,self.dirs)));
             ui.add_space(4.0);
         });
+        if self.deleting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status="正在删除目录，请等待操作完成…".into();
+        }
+        egui::TopBottomPanel::bottom("summary").show(ctx,|ui|{
+            let count:usize=self.results.values().map(|f|f.rows.len()).sum();
+            let bytes:u64=self.results.values().map(|f|f.bytes()).sum();
+            ui.label(format!("可疑目录 {} · 涉及音频 {} · {}",self.results.len(),count,size(bytes)));
+            ui.weak("Fake 为启发式可疑结果，不代表音源真实性已证实。请用 Spek 人工复核。");
+        });
         let mut action=None;
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.horizontal(|ui|{
@@ -224,11 +234,11 @@ impl eframe::App for App {
                 let root=self.root.as_ref();
                 let all:Vec<_>=self.results.values().filter(|f|root.is_some_and(|r|scan::deletable(r,f))).map(|f|f.path.clone()).collect();
                 let mut checked=!all.is_empty() && all.iter().all(|p|self.selected.contains(p));
-                if ui.add_enabled(!self.busy && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选可删除项")).changed(){
+                if ui.add_enabled(!self.busy && !self.confirm && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选可删除项")).changed(){
                     if checked{self.selected.extend(all);}else{self.selected.clear();}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.add_enabled(!self.busy && !self.selected.is_empty(),egui::Button::new(format!("删除所选 ({})",self.selected.len())).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
+                    if ui.add_enabled(!self.busy && !self.confirm && !self.selected.is_empty(),egui::Button::new(format!("删除所选 ({})",self.selected.len())).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
                         self.confirm=true;self.permanent=false;self.typed.clear();
                     }
                 });
@@ -262,7 +272,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui|{
                             let can=self.root.as_ref().is_some_and(|r|scan::deletable(r,f));
                             let mut checked=self.selected.contains(p);
-                            if ui.add_enabled(can && !self.busy,egui::Checkbox::without_text(&mut checked)).changed(){
+                            if ui.add_enabled(can && !self.busy && !self.confirm,egui::Checkbox::without_text(&mut checked)).changed(){
                                 if checked{self.selected.insert(p.clone());}else{self.selected.remove(p);}
                             }
                             if ui.small_button(if self.expanded.contains(p){"▾"}else{"▸"}).clicked(){
@@ -274,8 +284,8 @@ impl eframe::App for App {
                             if resp.clicked(){if !self.expanded.remove(p){self.expanded.insert(p.clone());}}
                             resp.on_hover_text(friendly(p)).context_menu(|ui|{
                                 if ui.button("打开目录").clicked(){action=Some(Action::Open(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && f.quick,egui::Button::new("补做完整分析")).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && !self.confirm && f.quick,egui::Button::new("补做完整分析")).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
+                                if ui.add_enabled(!self.busy && !self.confirm && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
                                 if !can {ui.weak("根目录、含子目录或链接目录不可删除");}
                             });
                             ui.add_sized([155.0,22.0],egui::Label::new(egui::RichText::new(format!("{} {}/{} · {:.0}%",if f.quick{"采样"}else{"完整"},f.fake,f.denominator(),f.ratio())).color(egui::Color32::LIGHT_RED)));
@@ -284,11 +294,7 @@ impl eframe::App for App {
                     }
                 }
             });
-            ui.separator();
-            let count:usize=self.results.values().map(|f|f.rows.len()).sum();
-            let bytes:u64=self.results.values().map(|f|f.bytes()).sum();
-            ui.label(format!("可疑目录 {} · 涉及音频 {} · {}",self.results.len(),count,size(bytes)));
-            ui.weak("Fake 为启发式可疑结果，不代表音源真实性已证实。请用 Spek 人工复核。");
+
         });
         match action {
             Some(Action::Full(p))=>self.start(Some(p)),

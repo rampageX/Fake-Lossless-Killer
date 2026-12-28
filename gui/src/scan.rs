@@ -1,6 +1,6 @@
 use lossless_checker::{Finding, Inspection};
 use rayon::prelude::*;
-use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender}, time::SystemTime};
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Mutex}, time::SystemTime};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -136,6 +136,7 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
         }
     }
     let _ = tx.send(Event::Plan { root, dirs: plans.len(), files });
+    let decode_errors = Mutex::new(Vec::<String>::new());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build().map_err(|e| e.to_string())?;
     pool.install(|| {
         plans.into_par_iter().for_each(|(path, mut rows, stamps, indices)| {
@@ -145,6 +146,11 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
                 if !chosen.contains(&i) || cancel.load(Ordering::Relaxed) { return; }
                 let result = std::panic::catch_unwind(|| lossless_checker::inspect(&row.path))
                     .unwrap_or_else(|_| Inspection { finding: Finding::Error, sample_rate: None, cutoff_hz: None, detail: "检测引擎异常".into() });
+                if result.finding == Finding::Error {
+                    if let Ok(mut log) = decode_errors.lock() {
+                        log.push(format!("{}: {}", row.path.display(), result.detail));
+                    }
+                }
                 row.inspection = Some(result);
                 let _ = tx.send(Event::Progress);
             });
@@ -157,6 +163,7 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
             }
         });
     });
+    errors.extend(decode_errors.into_inner().unwrap_or_default());
     Ok(errors)
 }
 pub fn deletable(root: &Path, f: &Folder) -> bool {
@@ -210,6 +217,48 @@ mod tests {
         assert!(!o.fake(Finding::Unknown)); assert!(!o.fake(Finding::Error)); assert!(!o.fake(Finding::KnownLossy));
         assert!(!o.fake(Finding::Narrowed)); o.narrowed=true; assert!(o.fake(Finding::Narrowed));
         assert!(!o.fake(Finding::Upsampled)); o.upsampled=true; assert!(o.fake(Finding::Upsampled));
+    }
+    fn tone(path: &Path, hz: f64) {
+        // Deterministic synthetic test signal, no copyrighted audio.
+        let rate=44100u32; let n=16384u32;
+        let mut data=Vec::new();
+        data.extend_from_slice(b"RIFF"); data.extend_from_slice(&(36+n*2).to_le_bytes()); data.extend_from_slice(b"WAVEfmt ");
+        data.extend_from_slice(&16u32.to_le_bytes()); data.extend_from_slice(&1u16.to_le_bytes()); data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&rate.to_le_bytes()); data.extend_from_slice(&(rate*2).to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes()); data.extend_from_slice(&16u16.to_le_bytes());
+        data.extend_from_slice(b"data"); data.extend_from_slice(&(n*2).to_le_bytes());
+        for i in 0..n {
+            let x=(12000.0*(std::f64::consts::TAU*hz*i as f64/rate as f64).sin()).round() as i16;
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        fs::write(path,data).unwrap();
+    }
+    #[test] fn scan_modes_and_independent_directories() {
+        let tmp=tempfile::tempdir().unwrap(); let root=tmp.path().canonicalize().unwrap();
+        let album=root.join("album"); let child=album.join("child");
+        fs::create_dir_all(&child).unwrap();
+        for i in 0..5 { tone(&album.join(format!("{i}.wav")),if i%2==0{10000.0}else{20500.0}); }
+        tone(&child.join("fake.wav"),10000.0); tone(&root.join("root.wav"),10000.0);
+        let mut opts=Options{quick:true,samples:3,threshold:80,narrowed:false,upsampled:false,jobs:2};
+        let cancel=AtomicBool::new(false);
+        let (tx,rx)=std::sync::mpsc::channel();
+        assert!(run(root.clone(),None,opts,false,&cancel,&tx).unwrap().is_empty());
+        let quick:Vec<_>=rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect();
+        assert_eq!(quick.len(),3);
+        let f=quick.iter().find(|f|f.path==album).unwrap();
+        assert_eq!((f.fake,f.checked,f.rows.len()),(3,3,5));
+        assert!(!deletable(&root,f));
+        opts.quick=false;
+        let (tx,rx)=std::sync::mpsc::channel();
+        assert!(run(root.clone(),None,opts,false,&cancel,&tx).unwrap().is_empty());
+        let full:Vec<_>=rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect();
+        assert_eq!(full.len(),2);
+        assert!(full.iter().any(|f|f.path==child));
+        assert!(!full.iter().any(|f|f.path==album));
+        cancel.store(true,Ordering::Relaxed);
+        let (tx,rx)=std::sync::mpsc::channel();
+        run(root,None,opts,false,&cancel,&tx).unwrap();
+        assert!(!rx.try_iter().any(|e|matches!(e,Event::Folder(_))));
     }
     #[test] fn deletion_guards() {
         let tmp = tempfile::tempdir().unwrap();

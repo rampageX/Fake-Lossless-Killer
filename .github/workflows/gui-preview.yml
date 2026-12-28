@@ -21,9 +21,9 @@ jobs:
       - name: Test upstream engine and CLI
         run: cargo test --locked
       - name: Resolve GUI dependencies
-        run: cargo generate-lockfile --manifest-path gui/Cargo.toml
+        run: if (-not (Test-Path gui/Cargo.lock)) { cargo generate-lockfile --manifest-path gui/Cargo.toml }
       - name: Test GUI and safety rules
-        run: cargo test --locked --manifest-path gui/Cargo.toml
+        run: cargo test --locked --release --manifest-path gui/Cargo.toml
       - name: Build Windows x64 release
         run: cargo build --locked --release --manifest-path gui/Cargo.toml
       - name: Package
