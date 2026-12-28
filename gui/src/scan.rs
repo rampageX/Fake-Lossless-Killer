@@ -1,8 +1,8 @@
 use lossless_checker::{Finding, Inspection};
-use crate::persistence::{Cache, Marker, ResultList, Rule};
+use crate::persistence::{Cache, HistoryCatalog, Marker, ResultList, Rule};
 use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
-use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Mutex}, time::SystemTime};
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Mutex}, time::{Duration, Instant, SystemTime}};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Options {
@@ -56,7 +56,8 @@ pub enum Event {
     Cached { path: PathBuf, marker: Marker },
     Cleared(PathBuf),
     ListLoaded { result: Result<ResultList, String>, merge: bool },
-    ListOperation(Result<String, String>),
+    HistoryUpdated { result: Result<HistoryCatalog, String>, message: String },
+    Marked,
     Progress,
     Folder(Folder),
     Done { cancelled: bool, errors: Vec<String> },
@@ -130,7 +131,33 @@ pub fn signature(stamps: &[Stamp]) -> Option<String> {
     }
     Some(format!("{hash:016x}"))
 }
-pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, cancel: &AtomicBool, tx: &Sender<Event>, cache_path: Option<&Path>, bypass: bool) -> Result<Vec<String>, String> {
+// Checkpoint the first completed directory immediately, then at most every five
+// seconds. The final checkpoint is unconditional, including on ordinary stop.
+struct Checkpoint<'a> {
+    cache: Cache,
+    path: Option<&'a Path>,
+    last: Option<Instant>,
+}
+impl Checkpoint<'_> {
+    fn mark(&mut self, path: PathBuf, marker: Marker) -> Result<(), String> {
+        self.cache.entries.insert(path, marker);
+        if let Some(path) = self.path {
+            if self.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                self.last = Some(Instant::now());
+                self.cache.save(path)?;
+            }
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<(), String> {
+        if let Some(path) = self.path { self.cache.save(path)?; }
+        Ok(())
+    }
+}
+pub fn run(root: PathBuf, only: Option<PathBuf>, opts: Options, auto: bool, cancel: &AtomicBool, tx: &Sender<Event>, cache_path: Option<&Path>, bypass: bool) -> Result<Vec<String>, String> {
+    run_with_inspector(root, only, opts, auto, cancel, tx, cache_path, bypass, lossless_checker::inspect)
+}
+fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, cancel: &AtomicBool, tx: &Sender<Event>, cache_path: Option<&Path>, bypass: bool, inspect: F) -> Result<Vec<String>, String> {
     let root = fs::canonicalize(root).map_err(|e| format!("工作目录: {e}"))?;
     if !root.is_dir() { return Err("工作目录不是文件夹".into()); }
     let (disk, suggested) = crate::storage::detect(&root);
@@ -187,7 +214,7 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
     let _ = tx.send(Event::Plan { root, dirs: plans.len(), files, cached: hits.len() });
     for (path, marker) in hits { let _ = tx.send(Event::Cached { path, marker }); }
     for path in empty { let _ = tx.send(Event::Cleared(path)); }
-    let cache = Mutex::new(cache);
+    let cache = Mutex::new(Checkpoint {cache, path:cache_path, last:None});
     let decode_errors = Mutex::new(Vec::<String>::new());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build().map_err(|e| e.to_string())?;
     pool.install(|| {
@@ -196,7 +223,7 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
             let chosen: BTreeSet<usize> = indices.into_iter().collect();
             rows.par_iter_mut().enumerate().for_each(|(i, row)| {
                 if !chosen.contains(&i) || cancel.load(Ordering::Relaxed) { return; }
-                let result = std::panic::catch_unwind(|| lossless_checker::inspect(&row.path))
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inspect(&row.path)))
                     .unwrap_or_else(|_| Inspection { finding: Finding::Error, sample_rate: None, cutoff_hz: None, detail: "检测引擎异常".into() });
                 if result.finding == Finding::Error {
                     if let Ok(mut log) = decode_errors.lock() {
@@ -218,10 +245,17 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
                     log.push(format!("扫描期间目录发生变化，未缓存: {}", path.display()));
                 }
             }
-            if !failed && unchanged && !cancel.load(Ordering::Relaxed) {
+            if !failed && unchanged {
                 if let Some(signature) = sig {
                     if let Ok(mut c) = cache.lock() {
-                        c.entries.insert(path.clone(), Marker { signature, rule: rule.clone(), matched: matches });
+                        let result=c.mark(path.clone(), Marker { signature, rule: rule.clone(), matched: matches });
+                        let _=tx.send(Event::Marked);
+                        if let Err(e)=result {
+                            if let Ok(mut log)=decode_errors.lock() {
+                                let message=format!("保存验证缓存失败: {e}");
+                                if !log.contains(&message){log.push(message);}
+                            }
+                        }
                     }
                 }
             }
@@ -234,10 +268,10 @@ pub fn run(root: PathBuf, only: Option<PathBuf>, mut opts: Options, auto: bool, 
         });
     });
     errors.extend(decode_errors.into_inner().unwrap_or_default());
-    if let Some(path) = cache_path {
-        if let Err(e) = cache.into_inner().unwrap_or_default().save(path) {
-            errors.push(format!("保存验证缓存失败: {e}"));
-        }
+    let cache=cache.into_inner().map_err(|_|"验证缓存锁异常".to_owned())?;
+    if let Err(e)=cache.finish() {
+        let message=format!("保存验证缓存失败: {e}");
+        if !errors.contains(&message){errors.push(message);}
     }
     Ok(errors)
 }
@@ -387,6 +421,48 @@ mod tests {
         assert!(!errors.is_empty());
         assert!(!Cache::load(&cache_path).unwrap().entries.contains_key(&child));
         assert_eq!(counts(&scan(opts,false).0),(1,3,1));
+    }
+    #[test] fn stop_preserves_completed_directory_and_checkpoint() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("music");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let root=root.canonicalize().unwrap();
+        tone(&root.join("a/one.wav"),10000.0);
+        tone(&root.join("b/two.wav"),10000.0);
+        let cache=tmp.path().join("cache.json");
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let (tx,rx)=std::sync::mpsc::channel();
+        let cancel=AtomicBool::new(false);
+        let errors=run_with_inspector(root.clone(),None,opts,false,&cancel,&tx,Some(&cache),false,|path|{
+            let result=lossless_checker::inspect(path);
+            cancel.store(true,Ordering::Relaxed);
+            result
+        }).unwrap();
+        assert!(errors.is_empty());
+        let entries=Cache::load(&cache).unwrap().entries;
+        assert_eq!(entries.len(),1);
+        assert_eq!(rx.try_iter().filter(|e|matches!(e,Event::Marked)).count(),1);
+        cancel.store(false,Ordering::Relaxed);
+        let (tx,rx)=std::sync::mpsc::channel();
+        assert!(run(root,None,opts,false,&cancel,&tx,Some(&cache),false).unwrap().is_empty());
+        assert!(rx.try_iter().any(|e|matches!(e,Event::Plan{cached:1,files:1,..})));
+        assert_eq!(Cache::load(&cache).unwrap().entries.len(),2);
+    }
+    #[test] fn checkpoint_persists_during_scan() {
+        let tmp=tempfile::tempdir().unwrap();
+        let path=tmp.path().join("cache.json");
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let marker=Marker{signature:"a".into(),rule:opts.into(),matched:false};
+        let mut cp=Checkpoint{cache:Cache::default(),path:Some(&path),last:None};
+        cp.mark(tmp.path().join("one"),marker.clone()).unwrap();
+        assert_eq!(Cache::load(&path).unwrap().entries.len(),1);
+        cp.last=Some(Instant::now()-Duration::from_secs(6));
+        cp.mark(tmp.path().join("two"),marker.clone()).unwrap();
+        assert_eq!(Cache::load(&path).unwrap().entries.len(),2);
+        cp.mark(tmp.path().join("three"),marker).unwrap();
+        cp.finish().unwrap();
+        assert_eq!(Cache::load(&path).unwrap().entries.len(),3);
     }
     #[test] fn saved_results_roundtrip_and_live_delete_guard() {
         let tmp=tempfile::tempdir().unwrap();
