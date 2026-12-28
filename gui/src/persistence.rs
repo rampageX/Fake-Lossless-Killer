@@ -55,6 +55,17 @@ pub struct Review {
     pub folder: Folder,
     pub signature: Option<String>,
     pub engine: String,
+    #[serde(default)]
+    pub members: Vec<GroupMember>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupMember {pub folder:Folder,pub signature:Option<String>}
+impl Review {
+    pub fn remap(&mut self,from:&Path,to:&Path){
+        self.root=crate::scan::remap_path(&self.root,from,to);
+        crate::scan::remap_folder(&mut self.folder,from,to);
+        for m in &mut self.members{crate::scan::remap_folder(&mut m.folder,from,to);}
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Cache {
@@ -67,9 +78,11 @@ pub struct Cache {
     pub reviews: BTreeMap<PathBuf, Review>,
     #[serde(default)]
     pub restored: BTreeMap<PathBuf, Review>,
+    #[serde(default)]
+    pub tracked: BTreeMap<PathBuf, PathBuf>,
 }
 impl Default for Cache {
-    fn default() -> Self { Self { schema: SCHEMA, engine: ENGINE.into(), entries: BTreeMap::new(), false_positives: BTreeMap::new(), reviews:BTreeMap::new(), restored:BTreeMap::new() } }
+    fn default() -> Self { Self { schema: SCHEMA, engine: ENGINE.into(), entries: BTreeMap::new(), false_positives: BTreeMap::new(), reviews:BTreeMap::new(), restored:BTreeMap::new(), tracked:BTreeMap::new() } }
 }
 impl Cache {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -80,7 +93,7 @@ impl Cache {
         };
         let cache: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
         if cache.schema != SCHEMA { Ok(Self::default()) } else if cache.engine != ENGINE {
-            Ok(Self { false_positives: cache.false_positives, reviews:cache.reviews, restored:cache.restored, ..Self::default() })
+            Ok(Self { false_positives: cache.false_positives, reviews:cache.reviews, restored:cache.restored, tracked:cache.tracked, ..Self::default() })
         } else { Ok(cache) }
     }
     pub fn remap(&mut self, moves:&[(PathBuf,PathBuf)]) {
@@ -88,12 +101,12 @@ impl Cache {
             for map in [&mut self.reviews,&mut self.restored] {
                 let mut next=BTreeMap::new();
                 for (_,mut r) in std::mem::take(map) {
-                    r.root=crate::scan::remap_path(&r.root,from,to);
-                    crate::scan::remap_folder(&mut r.folder,from,to);
+                    r.remap(from,to);
                     next.insert(r.folder.path.clone(),r);
                 }
                 *map=next;
             }
+            self.tracked=std::mem::take(&mut self.tracked).into_iter().map(|(p,root)|(crate::scan::remap_path(&p,from,to),crate::scan::remap_path(&root,from,to))).collect();
             let keys:Vec<_>=self.false_positives.keys().filter(|p|p.starts_with(from)).cloned().collect();
             for key in keys {
                 if let Some(sig)=self.false_positives.remove(&key) {
@@ -108,12 +121,28 @@ impl Cache {
             }
         }
     }
+    pub fn group_marked(&self,p:&Path)->bool{
+        self.reviews.values().any(|r|r.kind==ReviewKind::Marked && !r.members.is_empty() && p.starts_with(&r.folder.path))
+    }
+    pub fn group_false(&self,p:&Path,sig:Option<&String>)->bool{
+        self.reviews.values().any(|r|r.kind==ReviewKind::FalsePositive && r.members.iter().any(|m|m.folder.path==p && m.signature.as_ref().is_some_and(|s|Some(s)==sig)))
+    }
+    pub fn invalidate_group_member(&mut self,p:&Path){
+        self.reviews.retain(|_,r|{
+            if r.kind==ReviewKind::FalsePositive && !r.members.is_empty(){
+                r.members.retain(|m|m.folder.path!=p);
+                !r.members.is_empty()
+            }else{true}
+        });
+    }
     pub fn suppress_confirmed(&self, list:&mut ResultList)->Vec<PathBuf>{
         let root=&list.root;
         let mut suppressed=vec![];
         list.folders.retain(|f|{
-            let exclude=crate::scan::is_marked(&f.path) || self.reviews.get(&f.path).is_some_and(|r|r.kind==ReviewKind::Marked) || self.false_positives.get(&f.path).is_some_and(|sig|
-                crate::scan::live_signature(root,&f.path).map_or(true,|live|&live==sig));
+            let scope=crate::scan::scope(root,&f.path);
+            let exclude=self.group_marked(&f.path) || crate::scan::is_marked(&f.path) || self.reviews.get(&f.path).is_some_and(|r|r.kind==ReviewKind::Marked) ||
+                self.reviews.values().any(|r|r.kind==ReviewKind::FalsePositive && r.members.iter().any(|m|m.folder.path==f.path && m.signature.as_ref().is_some_and(|sig|crate::scan::live_signature(scope,&f.path).map_or(true,|live|&live==sig)))) ||
+                self.false_positives.get(&f.path).is_some_and(|sig|crate::scan::live_signature(scope,&f.path).map_or(true,|live|&live==sig));
             if exclude{suppressed.push(f.path.clone());}
             !exclude
         });
@@ -127,6 +156,8 @@ pub struct ResultList {
     engine: String,
     pub root: PathBuf,
     pub folders: Vec<Folder>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    external: std::collections::BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<HistoryMeta>,
 }
@@ -138,7 +169,8 @@ pub fn is_result_path(path: &Path) -> bool {
 }
 impl ResultList {
     pub fn new(root: PathBuf, folders: Vec<Folder>) -> Self {
-        Self { schema: SCHEMA, engine: ENGINE.into(), root, folders, history: None }
+        let external=folders.iter().filter(|f|!f.path.starts_with(&root)).map(|f|f.path.clone()).collect();
+        Self { schema: SCHEMA, engine: ENGINE.into(), root, folders, external, history: None }
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if !is_result_path(path) { return Err("结果列表文件名须以 .flk.json 结尾".into()); }
@@ -158,7 +190,7 @@ impl ResultList {
         if !safe_path(&list.root) { return Err("结果列表工作目录无效".into()); }
         let mut seen = std::collections::BTreeSet::new();
         for f in &list.folders {
-            if !safe_path(&f.path) || !f.path.starts_with(&list.root) || !seen.insert(f.path.clone())
+            if !safe_path(&f.path) || (!f.path.starts_with(&list.root) && (!list.external.contains(&f.path) || f.path.parent().is_none())) || !seen.insert(f.path.clone())
                 || !f.matches || f.checked > f.rows.len() || f.fake > f.checked
                 || f.rows.iter().any(|r| !safe_path(&r.path) || r.path.parent() != Some(f.path.as_path())) {
                 return Err("结果列表包含无效或重复的目录/文件".into());
@@ -302,6 +334,7 @@ pub fn remap_history(dir:&Path,moves:&[(PathBuf,PathBuf)]) -> Vec<String> {
                 for f in &mut list.folders {changed |= crate::scan::remap_folder(f,from,to);}
             }
             if changed {
+                list.external=list.folders.iter().filter(|f|!f.path.starts_with(&list.root)).map(|f|f.path.clone()).collect();
                 let unique:std::collections::BTreeSet<_>=list.folders.iter().map(|f|&f.path).collect();
                 if unique.len()!=list.folders.len(){return Err("历史路径冲突，原记录未覆盖".into());}
                 list.save(&path)?;

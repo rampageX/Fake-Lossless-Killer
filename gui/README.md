@@ -97,3 +97,8 @@ cargo build --release --manifest-path gui/Cargo.toml
 ```
 
 The original CLI remains a separate read-only tool. Licensed GPL-3.0, as is the upstream engine.
+
+### Series management and moving directories
+
+- **标记（父目录） / 误报（父目录）:** select one or more result albums to review their immediate parent as a series, never the work directory itself. The confirmation lists the affected albums, including those without current suspicious results. The managed series can be expanded to inspect its member albums. Reset restores valid earlier results; changed or unchecked albums need analysis. A new or changed album is not automatically suppressed by a series false-positive decision.
+- **移动到…:** available on the current results, marked and false-positive pages, including their directory context menus. Whole selected directories are moved, including non-audio files. A destination outside the work directory is supported; managed status, pending tracking and saved history paths are updated. Same-name targets are not replaced. Cross-volume transfers verify copied content and timestamps before removing the original; on failure, the error may identify retained staging or backup directories for recovery.

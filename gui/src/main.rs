@@ -3,6 +3,7 @@ mod scan;
 mod storage;
 mod persistence;
 mod review;
+mod moves;
 use persistence::{Review,ReviewKind};
 
 use eframe::egui;
@@ -55,7 +56,7 @@ struct App {
     total: usize, done: usize, dirs: usize, cached: usize, marked: usize, missing_cached: BTreeMap<PathBuf,persistence::Marker>, scanning: bool, status: String, disk: String, errors: Vec<String>, show_errors: bool,
     confirm: bool, confirm_mark: bool, confirm_false: bool, permanent: bool, typed: String,
     pending_list_delete: Option<persistence::HistoryRow>, confirm_clear: bool,
-    page: Page, reviews:Vec<Review>, review_selected:BTreeSet<PathBuf>, review_expanded:BTreeSet<PathBuf>, confirm_reset:bool, history: Vec<persistence::HistoryRow>, history_errors: Vec<String>, history_edit: Option<persistence::HistoryRow>,
+    page: Page, reviews:Vec<Review>, review_selected:BTreeSet<PathBuf>, review_expanded:BTreeSet<PathBuf>, confirm_reset:bool,parent_plan:Option<review::ParentPlan>,pending_move:Option<(Vec<PathBuf>,PathBuf)>, history: Vec<persistence::HistoryRow>, history_errors: Vec<String>, history_edit: Option<persistence::HistoryRow>,
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
@@ -76,7 +77,7 @@ impl App {
         Self { cfg, root: None, results: BTreeMap::new(), selected: BTreeSet::new(), expanded: BTreeSet::new(),
             rx: None, cancel: Arc::new(AtomicBool::new(false)), busy: false, deleting: false, total: 0, done: 0, dirs: 0, cached: 0, marked: 0, missing_cached: BTreeMap::new(), scanning: false,
             status: "请选择工作目录".into(), disk: "待识别".into(), errors: vec![], show_errors: false,
-            confirm: false, confirm_mark: false, confirm_false: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false, page:Page::Current,reviews:vec![],review_selected:BTreeSet::new(),review_expanded:BTreeSet::new(),confirm_reset:false, history:vec![],history_errors:vec![],history_edit:None }
+            confirm: false, confirm_mark: false, confirm_false: false, permanent: false, typed: String::new(), pending_list_delete: None, confirm_clear: false, page:Page::Current,reviews:vec![],review_selected:BTreeSet::new(),review_expanded:BTreeSet::new(),confirm_reset:false,parent_plan:None,pending_move:None, history:vec![],history_errors:vec![],history_edit:None }
     }
     fn options(&self, full: bool) -> Options {
         Options { quick: self.cfg.quick && !full, samples: self.cfg.samples.clamp(1,1000),
@@ -154,6 +155,23 @@ impl App {
                     self.status=format!("已删除 {count} 个目录，失败 {}",self.errors.len());
                     self.busy=false; self.deleting=false; self.rx=None; break;
                 }
+                Event::ParentPlanned {result}=>{
+                    match result{Ok(plan)=>{self.parent_plan=Some(plan);self.status="请确认父目录操作范围".into();},Err(e)=>{self.errors=vec![e];self.status="父目录操作不可用".into();}}
+                    self.busy=false;self.rx=None;break;
+                }
+                Event::Moved {moves,updated,errors}=>{
+                    let count=moves.len();
+                    for (from,to) in &moves{
+                        for (_,mut f) in std::mem::take(&mut self.results){scan::remap_folder(&mut f,from,to);self.results.insert(f.path.clone(),f);}
+                        for r in &mut self.reviews{r.remap(from,to);}
+                        self.expanded=std::mem::take(&mut self.expanded).into_iter().map(|p|scan::remap_path(&p,from,to)).collect();
+                        self.review_expanded=std::mem::take(&mut self.review_expanded).into_iter().map(|p|scan::remap_path(&p,from,to)).collect();
+                        self.missing_cached=std::mem::take(&mut self.missing_cached).into_iter().map(|(p,m)|(scan::remap_path(&p,from,to),m)).collect();
+                    }
+                    for f in updated{self.results.insert(f.path.clone(),f);}
+                    self.selected.clear();self.review_selected.clear();self.errors=errors;self.status=format!("已移动 {count} 个目录 · 错误 {}",self.errors.len());
+                    self.busy=false;self.rx=None;break;
+                }
                 Event::ReviewsLoaded {result}=>{
                     match result{
                         Ok(rows)=>{self.reviews=rows;self.review_selected.clear();self.status="人工处理记录已载入".into();self.errors.clear();}
@@ -179,8 +197,7 @@ impl App {
                     self.reviews.retain(|r|!removed.contains(&r.folder.path));
                     for (from,to) in &moves{
                         for r in &mut self.reviews{
-                            r.root=scan::remap_path(&r.root,from,to);
-                            scan::remap_folder(&mut r.folder,from,to);
+                            r.remap(from,to);
                         }
                     }
                     let mut queued=0;
@@ -189,7 +206,7 @@ impl App {
                             if let Some(first)=restored.first(){self.root=Some(first.root.clone());self.cfg.root=friendly(&first.root);}
                         }
                         for r in restored{
-                            if self.root.as_ref().is_some_and(|root|r.folder.path.starts_with(root)){
+                            if self.root.as_ref().is_some_and(|root|r.root==*root || r.folder.path.starts_with(root)){
                                 self.results.insert(r.folder.path.clone(),r.folder);
                             }else{queued+=1;}
                         }
@@ -275,16 +292,30 @@ impl App {
                 // A confirmed false positive with changed audio becomes pending again.
                 for f in &list.folders {
                     if let Some(sig)=cache.false_positives.get(&f.path){
-                        if scan::live_signature(&list.root,&f.path).is_ok_and(|live|&live!=sig){
+                        if scan::live_signature(scan::scope(&list.root,&f.path),&f.path).is_ok_and(|live|&live!=sig){
                             cache.false_positives.remove(&f.path);cache.reviews.remove(&f.path);cache.entries.remove(&f.path);
                         }
                     }
                 }
+                // A changed group member is no longer covered by its previous confirmation.
+                for f in &list.folders{
+                    if !cache.reviews.values().any(|r|r.kind==ReviewKind::FalsePositive && r.members.iter().any(|m|m.folder.path==f.path)){continue;}
+                    let sig=scan::live_signature(scan::scope(&list.root,&f.path),&f.path).ok();
+                    if sig.is_some() && !cache.group_false(&f.path,sig.as_ref()){cache.invalidate_group_member(&f.path);}
+                }
                 suppressed=cache.suppress_confirmed(&mut list);
+                for f in &list.folders{
+                    if !f.path.starts_with(&list.root){
+                        cache.tracked.insert(f.path.clone(),list.root.clone());
+                        if f.snapshot.is_some(){
+                            cache.restored.insert(f.path.clone(),Review{kind:ReviewKind::Marked,root:list.root.clone(),folder:f.clone(),signature:f.snapshot.as_ref().and_then(|s|scan::signature(s)),engine:persistence::ENGINE.into(),members:vec![]});
+                        }
+                    }
+                }
                 let mut seen:BTreeSet<_>=list.folders.iter().map(|f|f.path.clone()).collect();
                 for r in cache.restored.values(){
-                    if r.folder.path.starts_with(&list.root) && r.engine==persistence::ENGINE && !seen.contains(&r.folder.path)
-                        && scan::live_signature(&list.root,&r.folder.path).ok()==r.signature{
+                    if (r.root==list.root || r.folder.path.starts_with(&list.root)) && r.engine==persistence::ENGINE && !seen.contains(&r.folder.path)
+                        && scan::live_signature(scan::scope(&list.root,&r.folder.path),&r.folder.path).ok().is_some_and(|sig|Some(sig)==r.signature){
                         seen.insert(r.folder.path.clone());list.folders.push(r.folder.clone());
                     }
                 }
@@ -341,7 +372,7 @@ impl App {
     }
     fn selected_deletable(&self)->Vec<PathBuf>{
         let Some(root)=self.root.as_ref() else{return vec![];};
-        self.selected.iter().filter(|p|self.results.get(*p).is_some_and(|f|scan::deletable(root,f))).cloned().collect()
+        self.selected.iter().filter(|p|self.results.get(*p).is_some_and(|f|scan::deletable(scan::scope(root,&f.path),f))).cloned().collect()
     }
     fn refresh_reviews(&mut self){
         let opts=self.options(false);
@@ -358,10 +389,26 @@ impl App {
         let paths=self.review_selected.iter().cloned().collect();
         self.list_job(move||review::reset(&persistence::beside_exe("FLK.cache.json"),&persistence::history_dir(),paths));
     }
+    fn plan_parent(&mut self,kind:ReviewKind){
+        let Some(root)=self.root.clone() else{return;};
+        let targets=review::parent_targets(&root,self.selected.iter().cloned());
+        let pending=self.results.clone();let opts=self.options(false);
+        self.list_job(move||Event::ParentPlanned{result:review::plan_parent(&persistence::beside_exe("FLK.cache.json"),&root,targets,pending,kind,opts)});
+    }
+    fn choose_move(&mut self){
+        let paths:Vec<_>=if self.page==Page::Current{self.selected.iter().cloned().collect()}else{self.review_selected.iter().cloned().collect()};
+        if paths.is_empty(){return;}
+        if let Some(dest)=rfd::FileDialog::new().set_title("选择移动目标目录").pick_folder(){self.pending_move=Some((paths,dest));}
+    }
+    fn execute_move(&mut self){
+        let Some((paths,dest))=self.pending_move.take() else{return;};
+        let pending=self.results.values().cloned().collect();let root=self.root.clone();
+        self.list_job(move||moves::move_selected(&persistence::beside_exe("FLK.cache.json"),&persistence::history_dir(),root,pending,paths,dest,false));
+    }
     fn reviews_ui(&mut self,ui:&mut egui::Ui,action:&mut Option<Action>){
         let kind=if self.page==Page::Marked{ReviewKind::Marked}else{ReviewKind::FalsePositive};
         let records:Vec<_>=self.reviews.iter().filter(|r|r.kind==kind).collect();
-        let enabled=!self.busy && !self.confirm_reset;
+        let enabled=!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm_reset;
         ui.horizontal(|ui|{
             ui.heading(if kind==ReviewKind::Marked{"已标记目录"}else{"误报目录"});
             ui.weak(format!("{} 个",records.len()));
@@ -371,14 +418,30 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                 if ui.add_enabled(enabled && !self.review_selected.is_empty(),egui::Button::new(format!("重置 ({})",self.review_selected.len()))).clicked(){self.confirm_reset=true;}
+                if ui.add_enabled(enabled && !self.review_selected.is_empty(),egui::Button::new("移动到…")).clicked(){*action=Some(Action::MoveBatch);}
             });
         });
         ui.separator();
         if records.is_empty(){ui.weak(if self.busy{"正在读取记录…"}else{"暂无记录"});return;}
-        let rows:Vec<_>=records.iter().flat_map(|r|std::iter::once((*r,None)).chain((0..if self.review_expanded.contains(&r.folder.path){r.folder.rows.len()}else{0}).map(move|i|(*r,Some(i))))).collect();
+        let mut rows=vec![];
+        for r in records{
+            rows.push((r,None,None));
+            if !self.review_expanded.contains(&r.folder.path){continue;}
+            if r.members.is_empty(){
+                for i in 0..r.folder.rows.len(){rows.push((r,Some(&r.folder),Some(i)));}
+            }else{
+                for m in &r.members{
+                    let f=&m.folder;
+                    rows.push((r,Some(f),None));
+                    if self.review_expanded.contains(&f.path) || f.path==r.folder.path{
+                        for i in 0..f.rows.len(){rows.push((r,Some(f),Some(i)));}
+                    }
+                }
+            }
+        }
         egui::ScrollArea::vertical().auto_shrink([false,false]).show_rows(ui,27.0,rows.len(),|ui,range|{
             for i in range {
-                let (r,index)=rows[i];let f=&r.folder;let p=&f.path;
+                let (r,album,index)=rows[i];let f=album.unwrap_or(&r.folder);let p=&f.path;
                 if let Some(index)=index{
                     let row=&f.rows[index];
                     ui.horizontal(|ui|{
@@ -390,6 +453,14 @@ impl App {
                         label.on_hover_text(friendly(&row.path));
                         ui.add_sized([135.0,22.0],egui::Label::new(&detail).truncate()).on_hover_text(detail);
                         if ui.small_button("Spek ↗").clicked(){*action=Some(Action::Spek(row.path.clone()));}
+                    });
+                }else if album.is_some(){
+                    ui.horizontal(|ui|{
+                        ui.add_space(40.0);
+                        let label=f.path.strip_prefix(&r.folder.path).ok().filter(|p|!p.as_os_str().is_empty()).unwrap_or(&f.path);
+                        let resp=ui.add(egui::Label::new(egui::RichText::new(format!("▸ {} · {} 首",label.to_string_lossy(),f.rows.len())).color(egui::Color32::from_rgb(230,183,106))).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() && f.path!=r.folder.path{if !self.review_expanded.remove(p){self.review_expanded.insert(p.clone());}}
+                        resp.context_menu(|ui|{if ui.button("打开目录").clicked(){*action=Some(Action::Open(p.clone()));ui.close_menu();}});
                     });
                 }else{
                     ui.horizontal(|ui|{
@@ -406,8 +477,9 @@ impl App {
                         label.on_hover_text(friendly(p)).context_menu(|ui|{
                             if ui.button("打开目录").clicked(){*action=Some(Action::Open(p.clone()));ui.close_menu();}
                             if ui.add_enabled(enabled,egui::Button::new("重置此目录")).clicked(){*action=Some(Action::Reset(p.clone()));ui.close_menu();}
+                            if ui.add_enabled(enabled,egui::Button::new("移动到…")).clicked(){*action=Some(Action::Move(p.clone()));ui.close_menu();}
                         });
-                        ui.weak(format!("{} 首",f.rows.len()));
+                        ui.weak(if r.members.is_empty(){format!("{} 首",f.rows.len())}else{format!("{} 个专辑",r.members.len())});
                     });
                 }
             }
@@ -423,7 +495,7 @@ impl App {
         std::thread::spawn(move || {
             let mut removed=vec![]; let mut errors=vec![];
             for f in folders {
-                match scan::delete_folder(&root,&f,permanent) {
+                match scan::delete_folder(scan::scope(&root,&f.path),&f,permanent) {
                     Ok(())=>removed.push(f.path),
                     Err(e)=>errors.push(format!("{}: {e}",friendly(&f.path))),
                 }
@@ -433,7 +505,7 @@ impl App {
                 match persistence::Cache::load(&cache_path) {
                     Ok(mut c)=>{
                         let mut changed=false;
-                        for p in &removed {changed |= c.entries.remove(p).is_some();changed |= c.false_positives.remove(p).is_some();changed |= c.restored.remove(p).is_some();}
+                        for p in &removed {changed |= c.entries.remove(p).is_some();changed |= c.false_positives.remove(p).is_some();changed |= c.restored.remove(p).is_some();changed |= c.tracked.remove(p).is_some();}
                         if changed {if let Err(e)=c.save(&cache_path){errors.push(format!("更新验证缓存失败: {e}"));}}
                     }
                     Err(e)=>errors.push(format!("读取验证缓存失败: {e}")),
@@ -461,7 +533,7 @@ impl Drop for App {
         if let Ok(data)=serde_json::to_vec_pretty(&self.cfg) { let _=fs::write(config_path(),data); }
     }
 }
-enum Action { Full(PathBuf), Open(PathBuf), Spek(PathBuf), Delete(PathBuf), Mark(PathBuf), FalsePositive(PathBuf), Reset(PathBuf) }
+enum Action { Full(PathBuf), Open(PathBuf), Spek(PathBuf), Delete(PathBuf), Mark(PathBuf), FalsePositive(PathBuf), Reset(PathBuf), Move(PathBuf), MoveBatch, Parent(PathBuf,ReviewKind), ParentBatch(ReviewKind) }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -472,7 +544,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("setup").show(ctx,|ui|{
             ui.add_space(5.0);
             ui.horizontal(|ui|{
-                let active=!self.confirm_reset && !self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && self.history_edit.is_none();
+                let active=!self.confirm_reset && self.parent_plan.is_none() && self.pending_move.is_none() && !self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && self.history_edit.is_none();
                 if ui.add_enabled(active,egui::SelectableLabel::new(self.page==Page::Current,"当前分析结果")).clicked(){self.page=Page::Current;}
                 if ui.add_enabled(active,egui::SelectableLabel::new(self.page==Page::History,"历史分析列表")).clicked() && self.page!=Page::History {
                     self.page=Page::History;self.refresh_history();
@@ -496,7 +568,7 @@ impl eframe::App for App {
                 });
                 return;
             }
-            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
+            ui.add_enabled_ui(!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
                 ui.horizontal(|ui|{
                     ui.label("工作目录");
                     let width=(ui.available_width()-80.0).max(100.0);
@@ -524,7 +596,7 @@ impl eframe::App for App {
                 });
             });
             ui.horizontal(|ui|{
-                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
+                if ui.add_enabled(!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !self.cfg.root.trim().is_empty(),egui::Button::new("开始分析").fill(egui::Color32::from_rgb(27,100,70))).clicked(){self.start(None);}
                 if ui.add_enabled(self.scanning && !self.cancel.load(Ordering::Relaxed),egui::Button::new("停止")).clicked(){
                     self.cancel.store(true,Ordering::Relaxed);self.status="正在停止，等待当前文件完成…".into();
                 }
@@ -559,25 +631,29 @@ impl eframe::App for App {
                 ui.heading("Fake 目录");
                 let all:Vec<_>=self.results.keys().cloned().collect();
                 let mut checked=!all.is_empty() && all.iter().all(|p|self.selected.contains(p));
-                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选")).changed(){
+                if ui.add_enabled(!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none() && !all.is_empty(),egui::Checkbox::new(&mut checked,"全选")).changed(){
                     if checked{self.selected.extend(all);}else{self.selected.clear();}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    let enabled=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none();
+                    let enabled=!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none();
                     let count=self.selected_deletable().len();
                     if ui.add_enabled(enabled && count>0,egui::Button::new(format!("删除 ({count})")).fill(egui::Color32::from_rgb(120,40,42))).clicked(){
                         self.confirm=true;self.permanent=false;self.typed.clear();
                     }
-                    if ui.add_enabled(enabled && self.selected.iter().any(|p|self.results.get(p).is_some_and(|f|self.root.as_ref().is_some_and(|r|scan::markable(r,f)))),egui::Button::new(format!("标记 ({})",self.selected.len()))).clicked(){
+                    if ui.add_enabled(enabled && self.selected.iter().any(|p|self.results.get(p).is_some_and(|f|self.root.as_ref().is_some_and(|r|scan::markable(scan::scope(r,&f.path),f)))),egui::Button::new(format!("标记 ({})",self.selected.len()))).clicked(){
                         self.confirm_mark=true;
                     }
                     if ui.add_enabled(enabled && !self.selected.is_empty(),egui::Button::new(format!("误报 ({})",self.selected.len()))).clicked(){self.confirm_false=true;}
                 });
             });
-            ui.add_enabled_ui(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
+            ui.add_enabled_ui(!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),|ui| {
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(self.root.is_some(),egui::Button::new("保存分析结果列表")).clicked(){self.save_list();}
                     if ui.add_enabled(!self.results.is_empty(),egui::Button::new("清空列表")).clicked(){self.confirm_clear=true;}
+                    let can_parent=self.root.as_ref().is_some_and(|r|!review::parent_targets(r,self.selected.iter().cloned()).is_empty());
+                    if ui.add_enabled(can_parent,egui::Button::new("标记（父目录）")).clicked(){action=Some(Action::ParentBatch(ReviewKind::Marked));}
+                    if ui.add_enabled(can_parent,egui::Button::new("误报（父目录）")).clicked(){action=Some(Action::ParentBatch(ReviewKind::FalsePositive));}
+                    if ui.add_enabled(!self.selected.is_empty(),egui::Button::new("移动到…")).clicked(){action=Some(Action::MoveBatch);}
                 });
             });
             ui.separator();
@@ -607,9 +683,9 @@ impl eframe::App for App {
                         });
                     }else{
                         ui.horizontal(|ui|{
-                            let can=self.root.as_ref().is_some_and(|r|scan::deletable(r,f));
+                            let can=self.root.as_ref().is_some_and(|r|scan::deletable(scan::scope(r,&f.path),f));
                             let mut checked=self.selected.contains(p);
-                            if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Checkbox::without_text(&mut checked)).changed(){
+                            if ui.add_enabled(!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Checkbox::without_text(&mut checked)).changed(){
                                 if checked{self.selected.insert(p.clone());}else{self.selected.remove(p);}
                             }
                             if ui.small_button(if self.expanded.contains(p){"▾"}else{"▸"}).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){
@@ -628,11 +704,15 @@ impl eframe::App for App {
                             if resp.clicked(){if !self.expanded.remove(p){self.expanded.insert(p.clone());}}
                             resp.on_hover_text(friendly(p)).context_menu(|ui|{
                                 if ui.button("打开目录").clicked(){action=Some(Action::Open(p.clone()));ui.close_menu();}
-                                if ui.add_enabled(!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Button::new(if f.quick{"补做完整分析"}else{"重新完整分析"})).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
-                                let enabled=!self.busy && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none();
-                                let markable=self.root.as_ref().is_some_and(|r|scan::markable(r,f));
+                                if ui.add_enabled(!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none(),egui::Button::new(if f.quick{"补做完整分析"}else{"重新完整分析"})).clicked(){action=Some(Action::Full(p.clone()));ui.close_menu();}
+                                let enabled=!self.busy && self.parent_plan.is_none() && self.pending_move.is_none() && !self.confirm && !self.confirm_mark && !self.confirm_false && !self.confirm_clear && self.pending_list_delete.is_none();
+                                let markable=self.root.as_ref().is_some_and(|r|scan::markable(scan::scope(r,&f.path),f));
                                 if ui.add_enabled(enabled && markable,egui::Button::new("标记此目录")).clicked(){action=Some(Action::Mark(p.clone()));ui.close_menu();}
                                 if ui.add_enabled(enabled,egui::Button::new("误报此目录")).clicked(){action=Some(Action::FalsePositive(p.clone()));ui.close_menu();}
+                                let parent_ok=self.root.as_ref().is_some_and(|r|p.parent().is_some_and(|x|x!=r && x.starts_with(r)));
+                                if ui.add_enabled(enabled && parent_ok,egui::Button::new("标记（父目录）")).clicked(){action=Some(Action::Parent(p.clone(),ReviewKind::Marked));ui.close_menu();}
+                                if ui.add_enabled(enabled && parent_ok,egui::Button::new("误报（父目录）")).clicked(){action=Some(Action::Parent(p.clone(),ReviewKind::FalsePositive));ui.close_menu();}
+                                if ui.add_enabled(enabled && self.root.as_ref().is_some_and(|r|p!=r),egui::Button::new("移动到…")).clicked(){action=Some(Action::Move(p.clone()));ui.close_menu();}
                                 if ui.add_enabled(enabled && can,egui::Button::new("删除此目录")).clicked(){action=Some(Action::Delete(p.clone()));ui.close_menu();}
                                 if !can {ui.weak("根目录、含子目录或链接目录、未核对的历史结果不可删除");}
                             });
@@ -652,8 +732,33 @@ impl eframe::App for App {
             Some(Action::Mark(p))=>{self.selected.clear();self.selected.insert(p);self.confirm_mark=true;},
             Some(Action::FalsePositive(p))=>{self.selected.clear();self.selected.insert(p);self.confirm_false=true;},
             Some(Action::Reset(p))=>{self.review_selected.clear();self.review_selected.insert(p);self.confirm_reset=true;},
+            Some(Action::Move(p))=>{if self.page==Page::Current{self.selected.clear();self.selected.insert(p);}else{self.review_selected.clear();self.review_selected.insert(p);}self.choose_move();},
+            Some(Action::MoveBatch)=>self.choose_move(),
+            Some(Action::Parent(p,kind))=>{self.selected.clear();self.selected.insert(p);self.plan_parent(kind);},
+            Some(Action::ParentBatch(kind))=>self.plan_parent(kind),
             None=>{}
         };
+        if let Some(plan)=self.parent_plan.as_ref(){
+            let mut decision=None;
+            egui::Window::new("确认父目录操作").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label(format!("{} {} 个父目录，涵盖 {} 个音频目录。",if plan.kind==ReviewKind::Marked{"标记"}else{"确认误报"},plan.groups.len(),plan.groups.iter().map(|r|r.members.len()).sum::<usize>()));
+                if plan.other>0{ui.colored_label(egui::Color32::LIGHT_RED,format!("其中 {} 个目录没有当前有效的可疑检测证据，包括未扫描或未命中的目录。",plan.other));}
+                egui::ScrollArea::vertical().max_height(180.0).show(ui,|ui|{for r in &plan.groups{ui.label(friendly(&r.folder.path));}});
+                ui.weak("本操作覆盖整个父目录；标记只修改父目录名称。");
+                ui.horizontal(|ui|{if ui.button("取消").clicked(){decision=Some(false);}if ui.button("确认").clicked(){decision=Some(true);}});
+            });
+            if let Some(yes)=decision{if let Some(plan)=self.parent_plan.take(){if yes{self.list_job(move||review::apply_parent(&persistence::beside_exe("FLK.cache.json"),&persistence::history_dir(),plan));}}}
+        }
+        if let Some((paths,dest))=self.pending_move.as_ref(){
+            let mut decision=None;
+            egui::Window::new("确认移动目录").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                ui.label(format!("移动 {} 个目录到 {}",paths.len(),friendly(dest)));
+                egui::ScrollArea::vertical().max_height(180.0).show(ui,|ui|{for p in paths{ui.label(friendly(p));}});
+                ui.weak("保留原状态；同名目录不覆盖，跨盘移动先校验再清理源文件。");
+                ui.horizontal(|ui|{if ui.button("取消").clicked(){decision=Some(false);}if ui.button("移动").clicked(){decision=Some(true);}});
+            });
+            if let Some(yes)=decision{if yes{self.execute_move();}else{self.pending_move=None;}}
+        }
         if self.confirm {
             egui::Window::new("确认删除目录").collapsible(false).resizable(true).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
                 let eligible=self.selected_deletable();

@@ -62,10 +62,12 @@ pub enum Event {
     Folder(Folder),
     Done { cancelled: bool, errors: Vec<String> },
     Deleted { removed: Vec<PathBuf>, errors: Vec<String> },
+    ParentPlanned { result:Result<crate::review::ParentPlan,String> },
+    Moved { moves:Vec<(PathBuf,PathBuf)>, updated:Vec<Folder>, errors:Vec<String> },
     ReviewsLoaded { result: Result<Vec<Review>, String> },
     Reviewed { moves: Vec<(PathBuf,PathBuf)>, removed: Vec<PathBuf>, restored: Vec<Review>, recheck: usize, errors: Vec<String>, reset: bool },
 }
-fn reparse(meta: &fs::Metadata) -> bool {
+pub fn reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() { return true; }
     #[cfg(windows)] {
         use std::os::windows::fs::MetadataExt;
@@ -77,7 +79,7 @@ fn audio(path: &Path) -> bool {
     matches!(path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
         "flac" | "wav" | "m4a" | "aif" | "aiff" | "caf" | "alac" | "dsf" | "dff")
 }
-fn list(dir: &Path) -> std::io::Result<(Vec<Row>, Vec<Stamp>, Vec<PathBuf>)> {
+pub fn list(dir: &Path) -> std::io::Result<(Vec<Row>, Vec<Stamp>, Vec<PathBuf>)> {
     let mut rows = Vec::new();
     let mut stamps = Vec::new();
     let mut children = Vec::new();
@@ -87,7 +89,7 @@ fn list(dir: &Path) -> std::io::Result<(Vec<Row>, Vec<Stamp>, Vec<PathBuf>)> {
         let meta = fs::symlink_metadata(&path)?;
         let link = reparse(&meta);
         let is_dir = meta.is_dir();
-        if !link && is_dir { children.push(path.clone()); }
+        if !link && is_dir && !entry.file_name().to_string_lossy().starts_with(".flk-transfer-") { children.push(path.clone()); }
         if !link && meta.is_file() && audio(&path) {
             rows.push(Row { path, bytes: meta.len(), inspection: None });
         }
@@ -175,6 +177,8 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
         Some(Err(e)) => return Err(format!("读取验证缓存失败，为保护人工记录已停止: {e}")),
         None => Cache::default(),
     };
+    let tracked=cache.tracked.clone();
+    if !single{stack.extend(tracked.iter().filter(|(p,r)|**r==root && !p.starts_with(&root)).map(|(p,_)|p.clone()));}
     let rule = Rule::from(opts);
     let mut hits = Vec::new();
     let mut empty = Vec::new();
@@ -182,22 +186,29 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
     let mut files = 0;
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) { break; }
-        if !dir.starts_with(&root) || fs::canonicalize(&dir).ok().as_ref() != Some(&dir) {
+        if (!dir.starts_with(&root) && tracked.get(&dir)!=Some(&root)) || fs::canonicalize(&dir).ok().as_ref() != Some(&dir) {
             errors.push(format!("跳过已移动/重定向目录: {}", dir.display()));
             continue;
         }
         match list(&dir) {
             Ok((rows, stamps, children)) => {
                 // Descendants remain independent even when this album is cached.
-                if !single { stack.extend(children.into_iter().rev()); }
+                if !single && dir.starts_with(&root) { stack.extend(children.into_iter().rev()); }
                 let sig = signature(&stamps);
+                if cache.group_marked(&dir){
+                    empty.push(dir);continue;
+                }
+                if !bypass && !single && cache.group_false(&dir,sig.as_ref()){
+                    empty.push(dir);continue;
+                }
+                cache.invalidate_group_member(&dir);
                 // Explicitly marked albums stay managed even when automatic cache is bypassed.
                 if (dir != root && is_marked(&dir)) || cache.reviews.get(&dir).is_some_and(|r|r.kind==ReviewKind::Marked) {
                     cache.false_positives.remove(&dir);
                     cache.restored.remove(&dir);
                     if !cache.reviews.contains_key(&dir) {
                         let folder=Folder{path:dir.clone(),rows,snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts};
-                        cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::Marked,root:root.clone(),folder,signature:sig,engine:ENGINE.into()});
+                        cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::Marked,root:root.clone(),folder,signature:sig,engine:ENGINE.into(),members:vec![]});
                     }
                     empty.push(dir);
                     continue;
@@ -206,13 +217,13 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
                     if !bypass && !single && cache.false_positives.get(&dir).is_some_and(|m|Some(m)==sig.as_ref()) {
                         if !cache.reviews.contains_key(&dir) {
                             let folder=Folder{path:dir.clone(),rows,snapshot:None,quick:opts.quick,fake:0,checked:0,matches:true,options:opts};
-                            cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::FalsePositive,root:root.clone(),folder,signature:sig.clone(),engine:ENGINE.into()});
+                            cache.reviews.insert(dir.clone(),Review{kind:ReviewKind::FalsePositive,root:root.clone(),folder,signature:sig.clone(),engine:ENGINE.into(),members:vec![]});
                         }
                         hits.push((dir, Marker { signature: sig.unwrap(), rule:rule.clone(), matched:false }));
                         continue;
                     }
                     cache.false_positives.remove(&dir);
-                    cache.reviews.remove(&dir);
+                    if cache.reviews.get(&dir).is_some_and(|r|r.members.is_empty()){cache.reviews.remove(&dir);}
                     if !bypass && !single {
                         if let Some(r)=cache.restored.get(&dir).filter(|r|r.engine==ENGINE && r.signature==sig && Rule::from(r.folder.options)==rule) {
                             restored.push(r.folder.clone());
@@ -232,7 +243,7 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
                 } else {
                     cache.entries.remove(&dir);
                     cache.false_positives.remove(&dir);
-                    cache.reviews.remove(&dir);
+                    if cache.reviews.get(&dir).is_some_and(|r|r.members.is_empty()){cache.reviews.remove(&dir);}
                     cache.restored.remove(&dir);
                     empty.push(dir);
                 }
@@ -243,7 +254,7 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
             }
         }
     }
-    let _ = tx.send(Event::Plan { root, dirs: plans.len(), files, cached: hits.len()+restored.len() });
+    let _ = tx.send(Event::Plan { root:root.clone(), dirs: plans.len(), files, cached: hits.len()+restored.len() });
     for (path, marker) in hits { let _ = tx.send(Event::Cached { path, marker }); }
     for path in empty { let _ = tx.send(Event::Cleared(path)); }
     for folder in restored {let _=tx.send(Event::Folder(folder));}
@@ -294,8 +305,17 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
             }
             if matches || single {
                 let snapshot = unchanged.then_some(stamps);
-                let _ = tx.send(Event::Folder(Folder { path, rows, snapshot, quick: opts.quick, fake, checked, matches, options: opts }));
+                let f=Folder { path, rows, snapshot, quick: opts.quick, fake, checked, matches, options: opts };
+                if tracked.contains_key(&f.path) && !failed && unchanged{
+                    if let Ok(mut c)=cache.lock(){
+                        if matches{
+                            c.cache.restored.insert(f.path.clone(),Review{kind:ReviewKind::Marked,root:root.clone(),folder:f.clone(),signature:f.snapshot.as_ref().and_then(|s|signature(s)),engine:ENGINE.into(),members:vec![]});
+                        }else{c.cache.tracked.remove(&f.path);c.cache.restored.remove(&f.path);}
+                    }
+                }
+                let _ = tx.send(Event::Folder(f));
             } else if !failed && unchanged {
+                if let Ok(mut c)=cache.lock(){c.cache.tracked.remove(&path);c.cache.restored.remove(&path);}
                 let _ = tx.send(Event::Cleared(path));
             }
         });
@@ -309,6 +329,9 @@ fn run_with_inspector<F: Fn(&Path)->Inspection + Sync>(root: PathBuf, only: Opti
     Ok(errors)
 }
 // Confirm a live direct directory without changing any audio or folder names.
+pub fn scope<'a>(root:&'a Path,path:&'a Path)->&'a Path{
+    if path.starts_with(root){root}else{path.parent().unwrap_or(path)}
+}
 pub fn live_signature(root:&Path,path:&Path)->Result<String,String>{
     if !path.starts_with(root) || fs::canonicalize(root).ok().as_deref()!=Some(root)
         || fs::canonicalize(path).ok().as_deref()!=Some(path) {
@@ -657,6 +680,63 @@ mod tests {
         assert!(Cache::load(&cache_path).unwrap().suppress_confirmed(&mut report).is_empty());
         assert!(scan(full,false).iter().any(|e|matches!(e,Event::Folder(_))));
         assert!(!Cache::load(&cache_path).unwrap().false_positives.contains_key(&album));
+    }
+    #[test] fn parent_groups_and_cross_volume_pending_tracking(){
+        use crate::{review,moves};
+        let tmp=tempfile::tempdir().unwrap();let root=tmp.path().join("music");let dest=tmp.path().join("outside");
+        fs::create_dir_all(root.join("series/a")).unwrap();fs::create_dir_all(root.join("series/b")).unwrap();fs::create_dir_all(&dest).unwrap();
+        let root=root.canonicalize().unwrap();let dest=dest.canonicalize().unwrap();
+        let parent=root.join("series");let a=parent.join("a");let b=parent.join("b");
+        tone(&a.join("1.wav"),10000.0);tone(&b.join("2.wav"),10000.0);
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let cache=tmp.path().join("cache.json");let history=tmp.path().join("history");
+        let scan=|bypass|{
+            let (tx,rx)=std::sync::mpsc::channel();
+            let errors=run(root.clone(),None,opts,false,&AtomicBool::new(false),&tx,Some(&cache),bypass).unwrap();assert!(errors.is_empty(),"{errors:?}");
+            rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect::<Vec<_>>()
+        };
+        let results=scan(false);assert_eq!(results.len(),2);
+        let saved=crate::persistence::save_history(&history,ResultList::new(root.clone(),results.clone())).unwrap();
+        let pending=results.iter().map(|f|(f.path.clone(),f.clone())).collect();
+        let targets=review::parent_targets(&root,vec![a.clone(),b.clone()]);
+        assert_eq!(targets,vec![parent.clone()]);
+        assert!(review::parent_targets(&root,vec![parent.clone()]).is_empty());
+        let plan=review::plan_parent(&cache,&root,targets,pending,ReviewKind::Marked,opts).unwrap();assert_eq!(plan.groups[0].members.len(),2);
+        assert!(matches!(review::apply_parent(&cache,&history,plan),Event::Reviewed{ref errors,..} if errors.is_empty()));
+        let marked=root.join("☠ series");assert!(marked.join("a/1.wav").exists()&&!parent.exists());
+        assert!(scan(true).is_empty());
+        assert!(matches!(review::reset(&cache,&history,vec![marked]),Event::Reviewed{ref errors,ref restored,..} if errors.is_empty()&&restored.len()==2));
+        let results=scan(false);assert_eq!(results.len(),2);
+        let fa=results.iter().find(|f|f.path==a).unwrap().clone();
+        let m=moves::move_selected(&cache,&history,Some(root.clone()),results,vec![a.clone()],dest.clone(),true);
+        assert!(matches!(m,Event::Moved{ref errors,ref moves,..} if errors.is_empty()&&moves.len()==1));
+        let outside=dest.join("a");assert!(!a.exists()&&outside.join("1.wav").exists());
+        assert_eq!(fs::metadata(outside.join("1.wav")).unwrap().len(),fa.rows[0].bytes);
+        let report=crate::persistence::load_history(&history,&saved).unwrap();
+        assert!(report.folders.iter().any(|f|f.path==outside));
+        assert!(scan(false).iter().any(|f|f.path==outside));
+        fs::create_dir_all(root.join("origin")).unwrap();
+        let orig=root.join("origin").canonicalize().unwrap();
+        let pending:Vec<_>=scan(false);
+        // Collision never overwrites either side.
+        fs::create_dir_all(orig.join("a")).unwrap();
+        assert!(matches!(moves::move_selected(&cache,&history,Some(root.clone()),pending,vec![outside.clone()],orig,true),Event::Moved{ref errors,ref moves,..} if !errors.is_empty()&&moves.is_empty()));
+        assert!(outside.join("1.wav").exists());
+    }
+    #[test] fn parent_false_positive_new_or_changed_member_is_not_suppressed(){
+        let tmp=tempfile::tempdir().unwrap();let root=tmp.path().join("music");
+        fs::create_dir_all(root.join("series/a")).unwrap();fs::create_dir_all(root.join("series/b")).unwrap();
+        let root=root.canonicalize().unwrap();let a=root.join("series/a");let b=root.join("series/b");
+        tone(&a.join("a.wav"),10000.0);tone(&b.join("b.wav"),10000.0);
+        let opts=Options{quick:true,samples:1,threshold:80,narrowed:false,upsampled:false,jobs:1};
+        let path=tmp.path().join("cache.json");let history=tmp.path().join("history");
+        let scan=||{let(tx,rx)=std::sync::mpsc::channel();run(root.clone(),None,opts,false,&AtomicBool::new(false),&tx,Some(&path),false).unwrap();rx.try_iter().filter_map(|e|if let Event::Folder(f)=e{Some(f)}else{None}).collect::<Vec<_>>()};
+        let f=scan();let plan=crate::review::plan_parent(&path,&root,vec![root.join("series")],f.into_iter().map(|f|(f.path.clone(),f)).collect(),ReviewKind::FalsePositive,opts).unwrap();
+        assert!(matches!(crate::review::apply_parent(&path,&history,plan),Event::Reviewed{ref errors,..} if errors.is_empty()));
+        assert!(scan().is_empty());
+        tone(&a.join("new.wav"),10000.0);
+        assert!(scan().iter().any(|f|f.path==a));
+        let c=Cache::load(&path).unwrap();assert_eq!(c.reviews[&root.join("series")].members.len(),1);
     }
     #[test] fn review_catalog_migrates_older_cache_without_history(){
         let tmp=tempfile::tempdir().unwrap();
